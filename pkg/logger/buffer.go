@@ -1,25 +1,31 @@
 package logger
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Buffer provides asynchronous log processing with worker pool
 type Buffer struct {
-	entries    chan LogEntry
-	alerts     chan Alert
-	stopChan   chan struct{}
-	wg         sync.WaitGroup
-	output     OutputHandler
-	detector   DetectorHandler
-	workers    int
-	batchSize  int
+	entries      chan LogEntry
+	alerts       chan Alert
+	stopChan     chan struct{}
+	wg           sync.WaitGroup
+	output       OutputHandler
+	detector     DetectorHandler
+	workers      int
+	batchSize    int
 	batchTimeout time.Duration
-	metrics    *BufferMetrics
-	stopOnce   sync.Once
+	metrics      *BufferMetrics
+	stopOnce     sync.Once
+	// inFlight tracks entries that have been accepted but not yet written.
+	// Flush waits for this to reach 0.
+	inFlight    atomic.Int64
+	blockOnFull bool
 }
 
 // OutputHandler is the interface for handling log output
@@ -103,17 +109,58 @@ func NewBuffer(size int, workers int, output OutputHandler, detector DetectorHan
 		workers = 1
 	}
 	return &Buffer{
-		entries:     make(chan LogEntry, size),
-		alerts:      make(chan Alert, size),
-		stopChan:    make(chan struct{}),
-		output:      output,
-		detector:    detector,
-		workers:     workers,
-		batchSize:   batchSize,
+		entries:      make(chan LogEntry, size),
+		alerts:       make(chan Alert, size),
+		stopChan:     make(chan struct{}),
+		output:       output,
+		detector:     detector,
+		workers:      workers,
+		batchSize:    batchSize,
 		batchTimeout: batchTimeout,
-		metrics:     NewBufferMetrics(),
+		metrics:      NewBufferMetrics(),
 	}
 }
+
+// BufferOption configures a Buffer constructed via NewBufferWithOptions.
+type BufferOption func(*Buffer)
+
+// WithSize sets the entry-channel capacity.
+func WithSize(n int) BufferOption { return func(b *Buffer) { b.entries = make(chan LogEntry, n) } }
+
+// WithWorkers sets the number of worker goroutines.
+func WithWorkers(n int) BufferOption { return func(b *Buffer) { if n > 0 { b.workers = n } } }
+
+// WithBatchSize sets the batch size for bulk processing.
+func WithBatchSize(n int) BufferOption { return func(b *Buffer) { b.batchSize = n } }
+
+// WithFlushInterval sets the flush interval.
+func WithFlushInterval(d time.Duration) BufferOption { return func(b *Buffer) { b.batchTimeout = d } }
+
+// WithBlockOnFull enables backpressure (block instead of drop when full).
+func WithBlockOnFull() BufferOption { return func(b *Buffer) { b.blockOnFull = true } }
+
+// NewBufferWithOptions creates a Buffer from required dependencies plus options.
+func NewBufferWithOptions(output OutputHandler, detector DetectorHandler, opts ...BufferOption) *Buffer {
+	b := &Buffer{
+		entries:      make(chan LogEntry, 10000), // default
+		alerts:       make(chan Alert, 10000),
+		stopChan:     make(chan struct{}),
+		output:       output,
+		detector:     detector,
+		workers:      10,
+		batchSize:    100,
+		batchTimeout: 5 * time.Second,
+		metrics:      NewBufferMetrics(),
+	}
+	for _, opt := range opts {
+		opt(b)
+	}
+	return b
+}
+
+// SetBlockOnFull configures the buffer to block (instead of dropping) when the
+// channel is full. This provides backpressure at the cost of latency.
+func (b *Buffer) SetBlockOnFull(v bool) { b.blockOnFull = v }
 
 // Start starts the buffer workers. It spawns exactly b.workers goroutines
 // (plus one alert worker). Previously it spawned b.batchSize goroutines,
@@ -146,18 +193,31 @@ func (b *Buffer) Stop() {
 // security logger, silently dropping entries (and returning nil) is
 // dangerous: an operator can miss an ongoing attack.
 func (b *Buffer) Log(entry LogEntry) error {
-	// Fast-path: refuse immediately if we're already stopped. Without this,
-	// a closed stopChan and a channel-with-capacity would race in select and
-	// sometimes strand entries in the (now-undrained) channel.
+	// Fast-path: refuse immediately if we're already stopped.
 	select {
 	case <-b.stopChan:
 		b.metrics.IncrementLogsDropped()
 		return fmt.Errorf("buffer stopped; log entry dropped")
 	default:
 	}
+
+	if b.blockOnFull {
+		// Blocking mode: provide backpressure.
+		select {
+		case b.entries <- entry:
+			b.metrics.IncrementLogsProcessed()
+			b.inFlight.Add(1)
+			return nil
+		case <-b.stopChan:
+			b.metrics.IncrementLogsDropped()
+			return fmt.Errorf("buffer stopped; log entry dropped")
+		}
+	}
+
 	select {
 	case b.entries <- entry:
 		b.metrics.IncrementLogsProcessed()
+		b.inFlight.Add(1)
 		return nil
 	case <-b.stopChan:
 		b.metrics.IncrementLogsDropped()
@@ -181,6 +241,7 @@ func (b *Buffer) LogSync(entry LogEntry) error {
 	select {
 	case b.entries <- entry:
 		b.metrics.IncrementLogsProcessed()
+		b.inFlight.Add(1)
 		return nil
 	case <-b.stopChan:
 		b.metrics.IncrementLogsDropped()
@@ -233,6 +294,9 @@ func (b *Buffer) worker() {
 				b.metrics.IncrementErrors()
 				fmt.Fprintf(os.Stderr, "error: failed to write log entry: %v\n", err)
 			}
+			// Decrement inFlight AFTER the write completes so Flush can
+			// guarantee all accepted entries have been handed to output.
+			b.inFlight.Add(-1)
 
 			// Send alerts (non-blocking; dropped alerts are reported by Alert).
 			for _, alert := range alerts {
@@ -277,19 +341,33 @@ func (b *Buffer) Size() int {
 	return len(b.entries)
 }
 
-// Flush waits for all entries in the buffer to be processed
-func (b *Buffer) Flush() {
-	// Wait for buffer to empty with timeout
-	timeout := time.After(5 * time.Second)
+// FlushCtx waits for all entries to be processed AND in-progress writes to
+// complete, or until ctx is cancelled.
+func (b *Buffer) FlushCtx(ctx context.Context) {
 	for {
 		select {
-		case <-timeout:
+		case <-ctx.Done():
 			return
 		default:
-			if len(b.entries) == 0 {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
+		}
+		if len(b.entries) == 0 && b.inFlight.Load() == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
 }
+
+// Flush is a convenience wrapper that uses a 10s timeout context.
+func (b *Buffer) Flush() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b.FlushCtx(ctx)
+}
+
+// InFlight returns the number of entries that have been accepted but not yet
+// handed to the output handler's Write method.
+func (b *Buffer) InFlight() int64 { return b.inFlight.Load() }

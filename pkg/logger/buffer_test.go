@@ -289,3 +289,68 @@ func TestTruncateForLog(t *testing.T) {
 	assert.Equal(t, 80+len("..."), len(truncateForLog(long, 80)))
 	assert.Contains(t, truncateForLog(long, 80), "...")
 }
+
+func TestBufferBlockOnFull(t *testing.T) {
+	out := &fakeOutput{}
+	buf := NewBuffer(1, 1, out, nil, 1, time.Second)
+	buf.SetBlockOnFull(true)
+	// Don't start workers — fill the 1-capacity channel.
+	require.NoError(t, buf.Log(NewLogEntry(LevelInfo, "first")))
+
+	// Second Log should block (channel full, no worker draining).
+	done := make(chan error, 1)
+	go func() { done <- buf.Log(NewLogEntry(LevelInfo, "second")) }()
+
+	select {
+	case <-done:
+		t.Fatal("BlockOnFull should block when buffer is full")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Start the worker; now the blocked entry should drain.
+	buf.wg.Add(1)
+	go buf.worker()
+	buf.wg.Add(1)
+	go buf.alertWorker()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked entry should complete once a worker starts")
+	}
+
+	buf.Stop()
+}
+
+func TestBufferFlushWaitsForInProgressWrite(t *testing.T) {
+	// Inject a slow Write (50ms) to prove Flush waits for the write, not
+	// just the channel drain.
+	slowOut := &fakeOutput{}
+	buf := NewBuffer(4, 1, slowOut, nil, 1, time.Second)
+	buf.Start()
+	defer buf.Stop()
+
+	// Replace the output with a slow one.
+	buf.output = &slowOutput{delay: 50 * time.Millisecond}
+
+	buf.Log(NewLogEntry(LevelInfo, "slow"))
+	buf.Flush()
+
+	// If Flush didn't wait for inFlight, this would be 1 (still writing).
+	assert.Equal(t, int64(0), buf.InFlight())
+	slowOut.mu.Lock()
+	assert.Len(t, slowOut.entries, 0) // went to slowOutput, not fakeOutput
+	slowOut.mu.Unlock()
+}
+
+// slowOutput wraps fakeOutput with a configurable delay.
+type slowOutput struct {
+	fakeOutput
+	delay time.Duration
+}
+
+func (s *slowOutput) Write(entry LogEntry) error {
+	time.Sleep(s.delay)
+	return nil
+}

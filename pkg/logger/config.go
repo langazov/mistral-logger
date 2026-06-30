@@ -160,6 +160,13 @@ type DetectionConfig struct {
 	WebhookURL string `yaml:"webhook_url"`
 	// AlertLogPath is the path for alert logging
 	AlertLogPath string `yaml:"alert_log_path"`
+	// MaxTrackedIPs caps the number of distinct IPs tracked in
+	// DetectionState maps. 0 = unlimited. Prevents unbounded memory growth
+	// under spoofed-source traffic.
+	MaxTrackedIPs int `yaml:"max_tracked_ips"`
+	// SweepInterval controls how often stale IP/user entries are pruned.
+	// 0 disables the sweeper (stale entries are still pruned on access).
+	SweepInterval time.Duration `yaml:"sweep_interval"`
 }
 
 // SetDefaults sets default values for the detection configuration
@@ -169,6 +176,12 @@ func (d *DetectionConfig) SetDefaults() {
 	}
 	if d.AlertOutput == "" {
 		d.AlertOutput = "console"
+	}
+	if d.MaxTrackedIPs == 0 {
+		d.MaxTrackedIPs = 100000 // 100k distinct IPs by default
+	}
+	if d.SweepInterval == 0 {
+		d.SweepInterval = 1 * time.Minute
 	}
 }
 

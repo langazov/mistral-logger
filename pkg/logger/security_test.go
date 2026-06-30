@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"context"
 	"testing"
 	"time"
 
@@ -284,7 +285,7 @@ func TestRateLimiterDoesNotOverAdmit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			rl.Wait()
+			rl.Wait(context.Background())
 			admitted.Add(1)
 		}()
 	}

@@ -1,13 +1,17 @@
 package logger
 
 import (
+	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -21,95 +25,6 @@ type Output interface {
 	Close() error
 	SetLevel(level Level)
 	GetLevel() Level
-}
-
-// Redactor applies field-name and regex-pattern based redaction to log entries
-// before they are formatted/written. It is used to keep secrets and PII out of
-// persisted logs. Patterns are pre-compiled once for performance and ReDoS
-// safety.
-type Redactor struct {
-	enabled    bool
-	fieldNames map[string]bool
-	patterns   []*regexp.Regexp
-	replacement string
-}
-
-// NewRedactor builds a Redactor from configuration. Invalid patterns are
-// ignored (a warning could be emitted by the caller); valid patterns are
-// compiled once and reused.
-func NewRedactor(cfg RedactionConfig) *Redactor {
-	r := &Redactor{
-		enabled:     cfg.Enabled,
-		fieldNames:  make(map[string]bool, len(cfg.Fields)),
-		replacement: cfg.RedactionText,
-	}
-	if r.replacement == "" {
-		r.replacement = "[REDACTED]"
-	}
-	for _, f := range cfg.Fields {
-		r.fieldNames[strings.ToLower(f)] = true
-	}
-	for _, p := range cfg.Patterns {
-		if re, err := regexp.Compile("(?i)" + p); err == nil {
-			r.patterns = append(r.patterns, re)
-		}
-	}
-	return r
-}
-
-// Apply returns a copy of entry with sensitive fields/values redacted.
-func (r *Redactor) Apply(entry LogEntry) LogEntry {
-	if r == nil || !r.enabled {
-		return entry
-	}
-
-	// Redact standard fields by pattern match.
-	for _, re := range r.patterns {
-		if re.MatchString(entry.UserID) {
-			entry.UserID = r.replacement
-		}
-		if re.MatchString(entry.IPAddress) {
-			entry.IPAddress = r.replacement
-		}
-		if re.MatchString(entry.RequestID) {
-			entry.RequestID = r.replacement
-		}
-		if re.MatchString(entry.SessionID) {
-			entry.SessionID = r.replacement
-		}
-		if re.MatchString(entry.Message) {
-			entry.Message = re.ReplaceAllString(entry.Message, r.replacement)
-		}
-	}
-
-	// Redact named fields entirely; redact string values by pattern.
-	if len(entry.Fields) > 0 {
-		out := make(map[string]interface{}, len(entry.Fields))
-		for k, v := range entry.Fields {
-			lk := strings.ToLower(k)
-			if r.fieldNames[lk] {
-				out[k] = r.replacement
-				continue
-			}
-			if s, ok := v.(string); ok {
-				redacted := false
-				for _, re := range r.patterns {
-					if re.MatchString(s) {
-						s = re.ReplaceAllString(s, r.replacement)
-						redacted = true
-					}
-				}
-				if redacted {
-					out[k] = s
-					continue
-				}
-			}
-			out[k] = v
-		}
-		entry.Fields = out
-	}
-
-	return entry
 }
 
 // AlertOutput is the interface for alert output handlers
@@ -474,6 +389,9 @@ type FileOutput struct {
 	config      FileOutputConfig
 	currentSize int64
 	redactor    *Redactor
+	// bgWG tracks detached compression/cleanup goroutines so Close can wait
+	// for them rather than racing with in-flight file operations.
+	bgWG sync.WaitGroup
 }
 
 // NewFileOutput creates a new file output handler. Files are created with mode
@@ -710,15 +628,20 @@ func (f *FileOutput) formatAlert(alert Alert) (string, error) {
 	return f.formatEntry(entry)
 }
 
-// Close closes the file output
+// Close closes the file output and waits for any in-flight background work
+// (compression, cleanup) to finish so we don't race on the file system.
 func (f *FileOutput) Close() error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	
+	var err error
 	if f.file != nil {
-		return f.file.Close()
+		err = f.file.Close()
+		f.file = nil
 	}
-	return nil
+	f.mu.Unlock()
+
+	// Wait for background goroutines outside the lock to avoid deadlock.
+	f.bgWG.Wait()
+	return err
 }
 
 // SetLevel sets the minimum log level
@@ -731,43 +654,76 @@ func (f *FileOutput) GetLevel() Level {
 	return f.minLevel
 }
 
-// rotate performs log rotation
+// rotate performs log rotation and tracks the detached compression/cleanup
+// goroutines on f.bgWG so Close can wait for them.
 func (f *FileOutput) rotate() error {
-	return rotateFile(f.config)
+	return f.rotateTracked()
 }
 
-// rotateFile rotates the log file
-func rotateFile(config FileOutputConfig) error {
-	// Check if rotation is needed
+// rotateTracked is the tracked version of rotateFile that registers detached
+// goroutines on the FileOutput's WaitGroup.
+func (f *FileOutput) rotateTracked() error {
+	config := f.config
+
 	info, err := os.Stat(config.Path)
 	if err != nil {
-		// File doesn't exist, nothing to rotate
-		return nil
+		return nil // file doesn't exist, nothing to rotate
 	}
-	
 	if info.Size() <= int64(config.MaxSizeMB)*1024*1024 {
 		return nil
 	}
-	
-	// Generate rotated filename with timestamp
+
 	timestamp := time.Now().Format("20060102-150405")
 	ext := filepath.Ext(config.Path)
 	base := strings.TrimSuffix(config.Path, ext)
 	rotatedPath := fmt.Sprintf("%s.%s%s", base, timestamp, ext)
-	
-	// Rename current file
+
 	if err := os.Rename(config.Path, rotatedPath); err != nil {
 		return fmt.Errorf("failed to rename file: %w", err)
 	}
-	
-	// Compress if enabled
+
+	if config.Compress {
+		f.bgWG.Add(1)
+		go func() {
+			defer f.bgWG.Done()
+			compressFile(rotatedPath)
+		}()
+	}
+
+	f.bgWG.Add(1)
+	go func() {
+		defer f.bgWG.Done()
+		cleanupOldFiles(config)
+	}()
+
+	return nil
+}
+
+// rotateFile rotates the log file (standalone, untracked). Used only by
+// NewFileOutputWithRedactor during construction.
+func rotateFile(config FileOutputConfig) error {
+	info, err := os.Stat(config.Path)
+	if err != nil {
+		return nil
+	}
+	if info.Size() <= int64(config.MaxSizeMB)*1024*1024 {
+		return nil
+	}
+
+	timestamp := time.Now().Format("20060102-150405")
+	ext := filepath.Ext(config.Path)
+	base := strings.TrimSuffix(config.Path, ext)
+	rotatedPath := fmt.Sprintf("%s.%s%s", base, timestamp, ext)
+
+	if err := os.Rename(config.Path, rotatedPath); err != nil {
+		return fmt.Errorf("failed to rename file: %w", err)
+	}
+
 	if config.Compress {
 		go compressFile(rotatedPath)
 	}
-	
-	// Cleanup old files
 	go cleanupOldFiles(config)
-	
+
 	return nil
 }
 
@@ -851,24 +807,134 @@ func (f *FileOutput) Sync() error {
 	return f.file.Sync()
 }
 
-// WebhookOutput sends alerts to a webhook URL
+// WebhookOutput sends alerts to a webhook URL via HTTP POST. It retries on
+// 429/5xx with exponential backoff and does not retry on 4xx (other than 429).
+// The URL must be HTTPS (validated at construction time by Config.Validate and
+// by NewWebhookOutput).
 type WebhookOutput struct {
-	url      string
-	minLevel Level
+	url        string
+	parsedURL  *url.URL
+	httpClient *http.Client
+	minLevel   Level
+	maxRetries int
+	timeout    time.Duration
+	redactor   *Redactor
 }
 
-// NewWebhookOutput creates a new webhook output handler
-func NewWebhookOutput(url string) (*WebhookOutput, error) {
+// webhookHTTPClient is overridable in tests.
+var webhookHTTPClient = func() *http.Client {
+	return &http.Client{Timeout: 10 * time.Second}
+}
+
+// NewWebhookOutput creates a new webhook output handler. The URL must use HTTPS.
+func NewWebhookOutput(rawURL string) (*WebhookOutput, error) {
+	return NewWebhookOutputWithRedactor(rawURL, nil)
+}
+
+// NewWebhookOutputWithRedactor creates a webhook output that applies a redactor
+// to the alert payload before sending.
+func NewWebhookOutputWithRedactor(rawURL string, redactor *Redactor) (*WebhookOutput, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid webhook URL: %w", err)
+	}
+	if parsed.Scheme != "https" {
+		return nil, fmt.Errorf("webhook URL must use https (got %q)", parsed.Scheme)
+	}
 	return &WebhookOutput{
-		url: url,
+		url:        rawURL,
+		parsedURL:  parsed,
+		httpClient: webhookHTTPClient(),
+		maxRetries: 3,
+		timeout:    10 * time.Second,
+		redactor:   redactor,
 	}, nil
 }
 
-// WriteAlert sends an alert to the webhook
+// WriteAlert sends an alert to the webhook as a JSON POST body. Retries on
+// 429/5xx with exponential backoff (100ms, 200ms, 400ms). Returns the last
+// error if all retries are exhausted.
 func (w *WebhookOutput) WriteAlert(alert Alert) error {
-	// In a real implementation, this would send an HTTP POST request
-	// For now, we'll just log to stderr
-	return fmt.Errorf("webhook not implemented: would send alert to %s", w.url)
+	return w.WriteAlertCtx(context.Background(), alert)
+}
+
+// WriteAlertCtx is the context-aware variant. It stops retrying when ctx is
+// cancelled.
+func (w *WebhookOutput) WriteAlertCtx(ctx context.Context, alert Alert) error {
+	if w.redactor != nil {
+		alert.Entry = w.redactor.Apply(alert.Entry)
+	}
+
+	body, err := json.Marshal(alert)
+	if err != nil {
+		return fmt.Errorf("marshal alert: %w", err)
+	}
+
+	var lastErr error
+	backoff := 100 * time.Millisecond
+	for attempt := 0; attempt <= w.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if attempt > 0 {
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			backoff *= 2
+		}
+		lastErr = w.doPost(ctx, body)
+		if lastErr == nil {
+			return nil
+		}
+		if !isRetryableWebhookError(lastErr) {
+			return lastErr
+		}
+	}
+	return fmt.Errorf("webhook POST failed after %d attempts: %w", w.maxRetries+1, lastErr)
+}
+
+// doPost performs a single HTTP POST.
+func (w *WebhookOutput) doPost(ctx context.Context, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", w.url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	return &webhookHTTPError{status: resp.StatusCode, body: string(respBody)}
+}
+
+// webhookHTTPError carries the HTTP status from a failed POST.
+type webhookHTTPError struct {
+	status int
+	body   string
+}
+
+func (e *webhookHTTPError) Error() string {
+	return fmt.Sprintf("webhook returned HTTP %d: %s", e.status, e.body)
+}
+
+// isRetryableWebhookError returns true for 429/5xx and transport errors.
+func isRetryableWebhookError(err error) bool {
+	var httpErr *webhookHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.status == 429 || httpErr.status >= 500
+	}
+	// Non-HTTP error (connection refused, timeout, DNS, etc.) — retryable.
+	return true
 }
 
 // Close closes the webhook output
@@ -919,9 +985,9 @@ func CreateOutputsFromConfig(config *Config) (*OutputManager, error) {
 	// Webhook output for alerts (if configured). The URL's scheme is verified
 	// HTTPS by Config.Validate() at logger construction time, so we will only
 	// send alert payloads (which may contain log details) over an encrypted
-	// channel.
+	// channel. The redactor is applied to the alert payload before sending.
 	if config.Detection.WebhookURL != "" {
-		webhook, err := NewWebhookOutput(config.Detection.WebhookURL)
+		webhook, err := NewWebhookOutputWithRedactor(config.Detection.WebhookURL, redactor)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create webhook output: %w", err)
 		}

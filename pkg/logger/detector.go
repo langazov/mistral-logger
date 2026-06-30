@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -13,21 +14,30 @@ import (
 
 // Detector analyzes log entries for potential security attacks
 type Detector struct {
-	rules     []DetectionRule
-	state     *DetectionState
-	mistral   *MistralClient
-	config    *DetectionConfig
-	mu        sync.RWMutex
-	alertChan chan<- Alert
+	rules      []DetectionRule
+	state      *DetectionState
+	mistral    *MistralClient
+	config     *DetectionConfig
+	mu         sync.RWMutex
+	alertChan  chan<- Alert
+	sweepStop  chan struct{} // closed to stop the background sweeper
+	sweepWG    sync.WaitGroup
 }
 
-// DetectionState tracks state for rate-based detection
+// DetectionState tracks state for rate-based detection. Keys whose timestamp
+// slices become empty are deleted to prevent unbounded map growth under
+// diverse-IP traffic (e.g. spoofed-source DDoS).
 type DetectionState struct {
 	mu             sync.Mutex
 	IPFailures     map[string][]time.Time
 	IPRequestCount map[string][]time.Time
 	UserFailures   map[string][]time.Time
 	RateCounters   map[string]*RateCounter
+	// maxTrackedIPs caps the number of distinct IPs tracked. When exceeded,
+	// the oldest entries are evicted. 0 = unlimited.
+	maxTrackedIPs int
+	// prunedKeys counts how many keys have been deleted for observability.
+	prunedKeys int64
 }
 
 // RateCounter tracks request rates
@@ -88,12 +98,23 @@ func NewDetectionState() *DetectionState {
 
 // NewDetector creates a new attack detector
 func NewDetector(config *DetectionConfig, mistralClient *MistralClient, alertChan chan<- Alert) (*Detector, error) {
+	// Apply detection config defaults so MaxTrackedIPs/SweepInterval are set.
+	if config != nil {
+		config.SetDefaults()
+	}
+
+	state := NewDetectionState()
+	if config != nil && config.MaxTrackedIPs > 0 {
+		state.maxTrackedIPs = config.MaxTrackedIPs
+	}
+
 	detector := &Detector{
 		rules:     make([]DetectionRule, 0),
-		state:     NewDetectionState(),
+		state:     state,
 		mistral:   mistralClient,
 		config:    config,
 		alertChan: alertChan,
+		sweepStop: make(chan struct{}),
 	}
 
 	// Load rules if configured. If a rules path is set but cannot be loaded,
@@ -110,7 +131,47 @@ func NewDetector(config *DetectionConfig, mistralClient *MistralClient, alertCha
 		detector.AddDefaultRules()
 	}
 
+	// Start the background sweeper that prunes stale IP/user entries.
+	if config != nil && config.SweepInterval > 0 {
+		detector.startSweeper(config.SweepInterval)
+	}
+
 	return detector, nil
+}
+
+// startSweeper launches a background goroutine that periodically prunes stale
+// tracking-map entries. The longest rule window determines "stale".
+func (d *Detector) startSweeper(interval time.Duration) {
+	// Compute a generous max age: 2× the longest rule window, default 10m.
+	maxAge := 10 * time.Minute
+	d.mu.RLock()
+	for _, r := range d.rules {
+		if r.Window > 0 && 2*r.Window > maxAge {
+			maxAge = 2 * r.Window
+		}
+	}
+	d.mu.RUnlock()
+
+	d.sweepWG.Add(1)
+	go func() {
+		defer d.sweepWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				d.state.Sweep(maxAge)
+			case <-d.sweepStop:
+				return
+			}
+		}
+	}()
+}
+
+// Close stops the background sweeper and waits for it to exit.
+func (d *Detector) Close() {
+	close(d.sweepStop)
+	d.sweepWG.Wait()
 }
 
 // rulesFile is the YAML schema for the on-disk rules file.
@@ -254,7 +315,7 @@ func (d *Detector) Detect(entry LogEntry) []Alert {
 
 	// AI-based detection
 	if d.config != nil && d.config.AIEnabled && d.mistral != nil && d.mistral.IsEnabled() {
-		if aiAlert, err := d.mistral.AnalyzeForAttacks(entry); err == nil && aiAlert != nil {
+		if aiAlert, err := d.mistral.AnalyzeForAttacks(context.Background(), entry); err == nil && aiAlert != nil {
 			alerts = append(alerts, *aiAlert)
 		} else if err != nil {
 			// Surface AI detection failures rather than swallowing them.
@@ -395,54 +456,143 @@ func (d *Detector) checkDDoSRule(rule DetectionRule, entry LogEntry) bool {
 	return false
 }
 
-// RecordFailure records a failed attempt
+// RecordFailure records a failed attempt. Timestamps outside the window are
+// pruned; if the resulting slice is empty after pruning (and before adding the
+// new timestamp), the key is deleted to prevent unbounded map growth.
 func (s *DetectionState) RecordFailure(ip string, t time.Time, threshold int, window time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Get existing failures for this IP
+	// Enforce the max-tracked-IPs cap before inserting a new key.
+	if s.maxTrackedIPs > 0 {
+		if _, exists := s.IPFailures[ip]; !exists {
+			s.evictOldestIP(s.IPFailures, s.maxTrackedIPs)
+		}
+	}
+
+	// Prune stale timestamps.
 	failures := s.IPFailures[ip]
-	
-	// Remove old failures
-	validFailures := make([]time.Time, 0)
+	validFailures := failures[:0]
 	now := time.Now()
 	for _, ft := range failures {
 		if now.Sub(ft) <= window {
 			validFailures = append(validFailures, ft)
 		}
 	}
-	
-	// Add new failure
+
+	// Add the new failure.
 	validFailures = append(validFailures, t)
 	s.IPFailures[ip] = validFailures
-	
-	// Check threshold
+
 	return len(validFailures) >= threshold
 }
 
-// RecordRequest records a request
+// RecordRequest records a request. See RecordFailure for the pruning strategy.
 func (s *DetectionState) RecordRequest(ip string, t time.Time, threshold int, window time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Get existing requests for this IP
+	if s.maxTrackedIPs > 0 {
+		if _, exists := s.IPRequestCount[ip]; !exists {
+			s.evictOldestIP(s.IPRequestCount, s.maxTrackedIPs)
+		}
+	}
+
 	requests := s.IPRequestCount[ip]
-	
-	// Remove old requests
-	validRequests := make([]time.Time, 0)
+	validRequests := requests[:0]
 	now := time.Now()
 	for _, rt := range requests {
 		if now.Sub(rt) <= window {
 			validRequests = append(validRequests, rt)
 		}
 	}
-	
-	// Add new request
+
 	validRequests = append(validRequests, t)
 	s.IPRequestCount[ip] = validRequests
-	
-	// Check threshold
+
 	return len(validRequests) >= threshold
+}
+
+// evictOldestIP removes the IP with the oldest newest-timestamp from the map
+// to make room for a new entry. Caller must hold s.mu.
+func (s *DetectionState) evictOldestIP(m map[string][]time.Time, cap int) {
+	if len(m) < cap {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for k, timestamps := range m {
+		if len(timestamps) == 0 {
+			// Free entry — take it immediately.
+			delete(m, k)
+			s.prunedKeys++
+			return
+		}
+		latest := timestamps[len(timestamps)-1]
+		if first || latest.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = latest
+			first = false
+		}
+	}
+	if oldestKey != "" {
+		delete(m, oldestKey)
+		s.prunedKeys++
+	}
+}
+
+// Sweep removes keys from all tracking maps whose newest timestamp is older
+// than maxAge. This is the periodic cleanup that prevents IPs that have stopped
+// sending from accumulating. It should be called on a timer (see
+// Detector.StartSweeper).
+func (s *DetectionState) Sweep(maxAge time.Duration) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	removed := 0
+	cutoff := time.Now().Add(-maxAge)
+
+	for ip, timestamps := range s.IPFailures {
+		if len(timestamps) == 0 || timestamps[len(timestamps)-1].Before(cutoff) {
+			delete(s.IPFailures, ip)
+			removed++
+		}
+	}
+	for ip, timestamps := range s.IPRequestCount {
+		if len(timestamps) == 0 || timestamps[len(timestamps)-1].Before(cutoff) {
+			delete(s.IPRequestCount, ip)
+			removed++
+		}
+	}
+	for user, timestamps := range s.UserFailures {
+		if len(timestamps) == 0 || timestamps[len(timestamps)-1].Before(cutoff) {
+			delete(s.UserFailures, user)
+			removed++
+		}
+	}
+	s.prunedKeys += int64(removed)
+	return removed
+}
+
+// Stats returns observability counters for the detection state.
+type DetectionStateStats struct {
+	TrackedIPFailures   int
+	TrackedIPRequests   int
+	TrackedUserFailures int
+	PrunedKeys          int64
+}
+
+// Stats returns a snapshot of tracking-map sizes and the cumulative prune count.
+func (s *DetectionState) Stats() DetectionStateStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return DetectionStateStats{
+		TrackedIPFailures:   len(s.IPFailures),
+		TrackedIPRequests:   len(s.IPRequestCount),
+		TrackedUserFailures: len(s.UserFailures),
+		PrunedKeys:          s.prunedKeys,
+	}
 }
 
 // createAlert creates an alert from a matched rule

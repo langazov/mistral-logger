@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"context"
 	"testing"
 	"time"
 
@@ -260,7 +261,7 @@ func TestLoggerFlushNoBuffer(t *testing.T) {
 func TestLoggerSync(t *testing.T) {
 	l := newTestLogger(t)
 	l.Info("x")
-	assert.NoError(t, l.Sync())
+	assert.NoError(t, l.Sync(context.Background()))
 }
 
 func TestLoggerGetMetricsNoBuffer(t *testing.T) {

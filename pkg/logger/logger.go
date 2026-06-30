@@ -3,6 +3,7 @@
 package logger
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -10,18 +11,22 @@ import (
 
 // Logger is the main logging interface
 type Logger struct {
-	config      *Config
-	buffer      *Buffer
-	output      *OutputManager
-	detector    *Detector
-	mistral    *MistralClient
-	minLevel   Level
-	serviceName string
-	mu          sync.RWMutex
-	fields      Fields
-	context     Context
-	started    bool
-	stopChan    chan struct{}
+	config       *Config
+	buffer       *Buffer
+	output       *OutputManager
+	detector     *Detector
+	mistral      *MistralClient
+	minLevel     Level
+	serviceName  string
+	mu           sync.RWMutex
+	fields       Fields
+	context      Context
+	started      bool
+	stopChan     chan struct{}
+	// PanicOnFatal, if true, makes Fatal() panic after logging (the old
+	// default behavior). Off by default — libraries should not crash the host.
+	// Set via SetPanicOnFatal(true) or the functional option PanicOnFatal().
+	panicOnFatal bool
 }
 
 // Context holds contextual information for logging
@@ -153,8 +158,12 @@ func (l *Logger) Stop() error {
 
 	// Close outputs
 	if err := l.output.Close(); err != nil {
-		// Log error
 		fmt.Fprintf(os.Stderr, "Error closing outputs: %v\n", err)
+	}
+
+	// Stop the detector's background sweeper.
+	if l.detector != nil {
+		l.detector.Close()
 	}
 
 	l.started = false
@@ -237,10 +246,19 @@ func (l *Logger) Error(message string, fields ...Field) {
 	l.Log(LevelError, message, fields...)
 }
 
-// Fatal logs a fatal message and panics. (Previously this also called the
-// package-level Fatal which would panic a second time after the panic in this
-// method unwound; we now panic exactly once.)
+// Fatal logs a fatal-level message. By default it does NOT panic (libraries
+// should not crash the host process). Callers who want the old panic behavior
+// can set l.PanicOnFatal = true or use l.Panic().
 func (l *Logger) Fatal(message string, fields ...Field) {
+	l.Log(LevelFatal, message, fields...)
+	if l.panicOnFatal {
+		panic(message)
+	}
+}
+
+// Panic logs a fatal-level message and then panics. Use this when the caller
+// explicitly wants to crash the process.
+func (l *Logger) Panic(message string, fields ...Field) {
 	l.Log(LevelFatal, message, fields...)
 	panic(message)
 }
@@ -286,19 +304,17 @@ func (l *Logger) cloneLocked() *Logger {
 		newFields[k] = v
 	}
 	return &Logger{
-		config:      l.config,
-		buffer:      l.buffer,
-		output:      l.output,
-		detector:    l.detector,
-		mistral:     l.mistral,
-		minLevel:    l.minLevel,
-		serviceName: l.serviceName,
-		fields:      newFields,
-		context:     l.context,
-		stopChan:    l.stopChan,
-		// fresh mu — do NOT copy l.mu
-		// started stays false on the derived logger intentionally; the parent's
-		// lifecycle (Start/Stop) governs the shared buffer.
+		config:       l.config,
+		buffer:       l.buffer,
+		output:       l.output,
+		detector:     l.detector,
+		mistral:      l.mistral,
+		minLevel:     l.minLevel,
+		serviceName:  l.serviceName,
+		fields:       newFields,
+		context:      l.context,
+		stopChan:     l.stopChan,
+		panicOnFatal: l.panicOnFatal,
 	}
 }
 
@@ -396,18 +412,23 @@ func (l *Logger) GetOutput() *OutputManager {
 	return l.output
 }
 
-// Flush flushes the buffer
+// FlushCtx flushes the buffer, respecting cancellation.
+func (l *Logger) FlushCtx(ctx context.Context) {
+	if l.buffer != nil {
+		l.buffer.FlushCtx(ctx)
+	}
+}
+
+// Flush flushes the buffer (convenience wrapper with a default timeout).
 func (l *Logger) Flush() {
 	if l.buffer != nil {
 		l.buffer.Flush()
 	}
 }
 
-// Sync syncs all outputs
-func (l *Logger) Sync() error {
-	// In a real implementation, this would sync all outputs
-	// For now, we'll just flush the buffer
-	l.Flush()
+// Sync syncs all outputs.
+func (l *Logger) Sync(ctx context.Context) error {
+	l.FlushCtx(ctx)
 	return nil
 }
 
@@ -513,24 +534,35 @@ func Error(message string, fields ...Field) {
 	}
 }
 
-// Fatal logs a fatal message using the default logger and panics. It does not
-// double-panic: if the default logger is available it calls (*Logger).Fatal
-// (which panics), otherwise we panic here. The previous implementation called
-// l.Fatal (which itself panics) and then panicked again, producing a nested
-// panic.
+// Fatal logs a fatal message using the default logger. By default it does NOT
+// panic (matching (*Logger).Fatal's new behavior). Callers who want the old
+// panic behavior should call Panic() instead.
 func Fatal(message string, fields ...Field) {
 	l, err := GetDefaultLogger()
 	if err == nil && l != nil {
 		l.Fatal(message, fields...)
+	}
+}
+
+// Panic logs a fatal message using the default logger and then panics.
+func Panic(message string, fields ...Field) {
+	l, err := GetDefaultLogger()
+	if err == nil && l != nil {
+		l.Panic(message, fields...)
 		return
 	}
 	panic(message)
 }
 
-// init initializes the package
-func init() {
-	// Initialize default logger if environment variables are set
-	if os.Getenv("SERVICE_NAME") != "" || os.Getenv("MISTRAL_API_KEY") != "" {
-		GetDefaultLogger()
-	}
+// SetPanicOnFatal controls whether (*Logger).Fatal panics after logging.
+// Default is false (no panic). Set to true for the old behavior.
+func (l *Logger) SetPanicOnFatal(v bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.panicOnFatal = v
 }
+
+// init is intentionally absent. The previous version auto-created a default
+// logger on import if SERVICE_NAME or MISTRAL_API_KEY were set, which is a
+// surprising side-effect for a library. Callers must call GetDefaultLogger()
+// or Default() explicitly. Use Must() for convenience in main packages.

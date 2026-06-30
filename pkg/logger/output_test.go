@@ -2,11 +2,15 @@ package logger
 
 import (
 	"compress/gzip"
+	"crypto/tls"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -334,14 +338,88 @@ func TestFileOutputSync(t *testing.T) {
 
 // ---------- WebhookOutput ----------
 
-func TestWebhookOutputWriteAlertStub(t *testing.T) {
-	w, err := NewWebhookOutput("https://hooks.example/x")
+func TestWebhookOutputRejectsHTTP(t *testing.T) {
+	_, err := NewWebhookOutput("http://hooks.example/x")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https")
+}
+
+func TestWebhookOutputWriteAlertSuccess(t *testing.T) {
+	var (
+		gotMethod string
+		gotPath   string
+		gotBody   []byte
+		gotCT     string
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotCT = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	original := webhookHTTPClient
+	webhookHTTPClient = func() *http.Client {
+		return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	}
+	defer func() { webhookHTTPClient = original }()
+
+	w, err := NewWebhookOutput(srv.URL + "/alert")
 	require.NoError(t, err)
-	err = w.WriteAlert(NewAlert("a", "t", SeverityLow, "m", LogEntry{}))
-	// Current implementation is a stub that returns an error mentioning
-	// "not implemented".
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not implemented")
+
+	alert := NewAlert("a1", "sql_injection", SeverityCritical, "bad input", NewLogEntry(LevelError, "x"))
+	require.NoError(t, w.WriteAlert(alert))
+
+	assert.Equal(t, "POST", gotMethod)
+	assert.Equal(t, "/alert", gotPath)
+	assert.Equal(t, "application/json", gotCT)
+	assert.Contains(t, string(gotBody), "sql_injection")
+}
+
+func TestWebhookOutputRetriesOn5xx(t *testing.T) {
+	var calls int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	original := webhookHTTPClient
+	webhookHTTPClient = func() *http.Client {
+		return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	}
+	defer func() { webhookHTTPClient = original }()
+
+	w, _ := NewWebhookOutput(srv.URL)
+	w.maxRetries = 3
+	require.NoError(t, w.WriteAlert(NewAlert("a", "t", SeverityLow, "m", LogEntry{})))
+	assert.Equal(t, int32(3), atomic.LoadInt32(&calls))
+}
+
+func TestWebhookOutputNoRetryOn4xx(t *testing.T) {
+	var calls int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	original := webhookHTTPClient
+	webhookHTTPClient = func() *http.Client {
+		return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	}
+	defer func() { webhookHTTPClient = original }()
+
+	w, _ := NewWebhookOutput(srv.URL)
+	err := w.WriteAlert(NewAlert("a", "t", SeverityLow, "m", LogEntry{}))
+	require.Error(t, err)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls))
 }
 
 func TestWebhookOutputLevelAndClose(t *testing.T) {
@@ -349,6 +427,33 @@ func TestWebhookOutputLevelAndClose(t *testing.T) {
 	w.SetLevel(LevelWarn)
 	assert.Equal(t, LevelWarn, w.GetLevel())
 	assert.NoError(t, w.Close())
+}
+
+func TestWebhookOutputRedactsPayload(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	original := webhookHTTPClient
+	webhookHTTPClient = func() *http.Client {
+		return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	}
+	defer func() { webhookHTTPClient = original }()
+
+	r := NewRedactor(RedactionConfig{Enabled: true, Fields: []string{"password"}})
+	w, err := NewWebhookOutputWithRedactor(srv.URL, r)
+	require.NoError(t, err)
+
+	entry := NewLogEntry(LevelWarn, "auth")
+	entry.Fields["password"] = "hunter2"
+	alert := NewAlert("a", "t", SeverityLow, "m", entry)
+	require.NoError(t, w.WriteAlert(alert))
+
+	assert.Contains(t, string(gotBody), "[REDACTED]")
+	assert.NotContains(t, string(gotBody), "hunter2")
 }
 
 // ---------- OutputManager ----------

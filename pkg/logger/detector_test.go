@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -300,6 +301,70 @@ func TestDetectionStateRecordRequestWindowExpiry(t *testing.T) {
 	// First in-window request should not trip (threshold 5).
 	tripped := s.RecordRequest("2.2.2.2", now, 5, time.Minute)
 	assert.False(t, tripped)
+}
+
+func TestDetectionStateSweepRemovesStaleKeys(t *testing.T) {
+	s := NewDetectionState()
+	now := time.Now()
+	// Record a failure that's now stale.
+	s.RecordFailure("3.3.3.3", now.Add(-2*time.Hour), 5, time.Minute)
+	// Record a fresh one.
+	s.RecordFailure("4.4.4.4", now, 5, time.Minute)
+
+	removed := s.Sweep(time.Hour)
+	assert.GreaterOrEqual(t, removed, 1)
+	// "3.3.3.3" should be gone; "4.4.4.4" should remain.
+	assert.Empty(t, s.IPFailures["3.3.3.3"])
+	assert.NotEmpty(t, s.IPFailures["4.4.4.4"])
+}
+
+func TestDetectionStateCapsTrackedIPs(t *testing.T) {
+	s := NewDetectionState()
+	s.maxTrackedIPs = 5
+
+	now := time.Now()
+	// Insert 5 distinct IPs (at the cap).
+	for i := 0; i < 5; i++ {
+		ip := fmt.Sprintf("10.0.0.%d", i)
+		s.RecordFailure(ip, now, 10, time.Minute)
+	}
+	stats := s.Stats()
+	assert.Equal(t, 5, stats.TrackedIPFailures)
+
+	// Insert a 6th — should evict the oldest and stay at 5.
+	s.RecordFailure("10.0.0.99", now, 10, time.Minute)
+	stats = s.Stats()
+	assert.Equal(t, 5, stats.TrackedIPFailures, "cap should be enforced")
+	assert.GreaterOrEqual(t, stats.PrunedKeys, int64(1))
+}
+
+func TestDetectionStateStats(t *testing.T) {
+	s := NewDetectionState()
+	s.RecordFailure("1.2.3.4", time.Now(), 5, time.Minute)
+	s.RecordRequest("5.6.7.8", time.Now(), 5, time.Minute)
+
+	stats := s.Stats()
+	assert.Equal(t, 1, stats.TrackedIPFailures)
+	assert.Equal(t, 1, stats.TrackedIPRequests)
+	assert.Equal(t, int64(0), stats.PrunedKeys)
+}
+
+func TestDetectorSweeperLifecycle(t *testing.T) {
+	cfg := &DetectionConfig{
+		Enabled:       true,
+		SweepInterval: 50 * time.Millisecond,
+		MaxTrackedIPs: 100,
+	}
+	d, err := NewDetector(cfg, nil, nil)
+	require.NoError(t, err)
+	defer d.Close()
+
+	// Record an entry; the sweeper should eventually prune stale ones.
+	d.state.RecordFailure("9.9.9.9", time.Now().Add(-2*time.Hour), 5, time.Minute)
+
+	require.Eventually(t, func() bool {
+		return d.state.Stats().TrackedIPFailures == 0
+	}, 2*time.Second, 50*time.Millisecond, "sweeper should prune stale entries")
 }
 
 // ---------- RateCounter ----------
