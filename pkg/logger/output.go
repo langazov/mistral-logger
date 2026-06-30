@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,95 @@ type Output interface {
 	Close() error
 	SetLevel(level Level)
 	GetLevel() Level
+}
+
+// Redactor applies field-name and regex-pattern based redaction to log entries
+// before they are formatted/written. It is used to keep secrets and PII out of
+// persisted logs. Patterns are pre-compiled once for performance and ReDoS
+// safety.
+type Redactor struct {
+	enabled    bool
+	fieldNames map[string]bool
+	patterns   []*regexp.Regexp
+	replacement string
+}
+
+// NewRedactor builds a Redactor from configuration. Invalid patterns are
+// ignored (a warning could be emitted by the caller); valid patterns are
+// compiled once and reused.
+func NewRedactor(cfg RedactionConfig) *Redactor {
+	r := &Redactor{
+		enabled:     cfg.Enabled,
+		fieldNames:  make(map[string]bool, len(cfg.Fields)),
+		replacement: cfg.RedactionText,
+	}
+	if r.replacement == "" {
+		r.replacement = "[REDACTED]"
+	}
+	for _, f := range cfg.Fields {
+		r.fieldNames[strings.ToLower(f)] = true
+	}
+	for _, p := range cfg.Patterns {
+		if re, err := regexp.Compile("(?i)" + p); err == nil {
+			r.patterns = append(r.patterns, re)
+		}
+	}
+	return r
+}
+
+// Apply returns a copy of entry with sensitive fields/values redacted.
+func (r *Redactor) Apply(entry LogEntry) LogEntry {
+	if r == nil || !r.enabled {
+		return entry
+	}
+
+	// Redact standard fields by pattern match.
+	for _, re := range r.patterns {
+		if re.MatchString(entry.UserID) {
+			entry.UserID = r.replacement
+		}
+		if re.MatchString(entry.IPAddress) {
+			entry.IPAddress = r.replacement
+		}
+		if re.MatchString(entry.RequestID) {
+			entry.RequestID = r.replacement
+		}
+		if re.MatchString(entry.SessionID) {
+			entry.SessionID = r.replacement
+		}
+		if re.MatchString(entry.Message) {
+			entry.Message = re.ReplaceAllString(entry.Message, r.replacement)
+		}
+	}
+
+	// Redact named fields entirely; redact string values by pattern.
+	if len(entry.Fields) > 0 {
+		out := make(map[string]interface{}, len(entry.Fields))
+		for k, v := range entry.Fields {
+			lk := strings.ToLower(k)
+			if r.fieldNames[lk] {
+				out[k] = r.replacement
+				continue
+			}
+			if s, ok := v.(string); ok {
+				redacted := false
+				for _, re := range r.patterns {
+					if re.MatchString(s) {
+						s = re.ReplaceAllString(s, r.replacement)
+						redacted = true
+					}
+				}
+				if redacted {
+					out[k] = s
+					continue
+				}
+			}
+			out[k] = v
+		}
+		entry.Fields = out
+	}
+
+	return entry
 }
 
 // AlertOutput is the interface for alert output handlers
@@ -377,57 +467,67 @@ func (c *ConsoleOutput) GetLevel() Level {
 
 // FileOutput writes log entries to a file with rotation support
 type FileOutput struct {
-	file       *os.File
-	path       string
-	mu         sync.Mutex
-	minLevel   Level
-	config     FileOutputConfig
+	file        *os.File
+	path        string
+	mu          sync.Mutex
+	minLevel    Level
+	config      FileOutputConfig
 	currentSize int64
+	redactor    *Redactor
 }
 
-// NewFileOutput creates a new file output handler
+// NewFileOutput creates a new file output handler. Files are created with mode
+// 0600 (owner-only) and parent directories with mode 0700, because log files
+// routinely contain user IDs, IP addresses, and other PII.
 func NewFileOutput(config FileOutputConfig, minLevel Level) (*FileOutput, error) {
-	// Create directory if it doesn't exist
+	return NewFileOutputWithRedactor(config, minLevel, nil)
+}
+
+// NewFileOutputWithRedactor is like NewFileOutput but applies a redactor to
+// every entry before it is written.
+func NewFileOutputWithRedactor(config FileOutputConfig, minLevel Level, redactor *Redactor) (*FileOutput, error) {
+	// Create directory if it doesn't exist (0700 — owner only).
 	dir := filepath.Dir(config.Path)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 		}
 	}
-	
-	// Open the file in append mode
-	file, err := os.OpenFile(config.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+
+	// Open the file in append mode (0600 — owner read/write only).
+	file, err := os.OpenFile(config.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %s: %w", config.Path, err)
 	}
-	
+
 	// Get current file size
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("failed to get file info: %w", err)
 	}
-	
+
 	// Rotate if file is too large
 	if info.Size() > int64(config.MaxSizeMB)*1024*1024 {
 		if err := rotateFile(config); err != nil {
 			file.Close()
 			return nil, fmt.Errorf("failed to rotate file: %w", err)
 		}
-		// Reopen the file after rotation
-		file, err = os.OpenFile(config.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		// Reopen the file after rotation (0600 — owner only)
+		file, err = os.OpenFile(config.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reopen file after rotation: %w", err)
 		}
 		info, _ = file.Stat()
 	}
-	
+
 	return &FileOutput{
-		file:       file,
-		path:       config.Path,
-		minLevel:   minLevel,
-		config:     config,
+		file:        file,
+		path:        config.Path,
+		minLevel:    minLevel,
+		config:      config,
 		currentSize: info.Size(),
+		redactor:    redactor,
 	}, nil
 }
 
@@ -436,7 +536,12 @@ func (f *FileOutput) Write(entry LogEntry) error {
 	if entry.Level < f.minLevel {
 		return nil
 	}
-	
+
+	// Redact sensitive fields before persisting.
+	if f.redactor != nil {
+		entry = f.redactor.Apply(entry)
+	}
+
 	formatted, err := f.formatEntry(entry)
 	if err != nil {
 		return fmt.Errorf("failed to format log entry: %w", err)
@@ -567,18 +672,23 @@ func (f *FileOutput) formatText(entry LogEntry) (string, error) {
 
 // WriteAlert writes an alert to the file
 func (f *FileOutput) WriteAlert(alert Alert) error {
+	// Redact sensitive fields in the embedded log entry before persisting.
+	if f.redactor != nil {
+		alert.Entry = f.redactor.Apply(alert.Entry)
+	}
+
 	formatted, err := f.formatAlert(alert)
 	if err != nil {
 		return fmt.Errorf("failed to format alert: %w", err)
 	}
-	
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	
+
 	if _, err := fmt.Fprintln(f.file, formatted); err != nil {
 		return fmt.Errorf("failed to write alert to file: %w", err)
 	}
-	
+
 	f.currentSize += int64(len(formatted)) + 1
 	return nil
 }
@@ -668,8 +778,9 @@ func compressFile(path string) {
 		return
 	}
 	defer src.Close()
-	
-	dst, err := os.Create(path + ".gz")
+
+	// 0600 — owner only; rotated logs may contain sensitive data.
+	dst, err := os.OpenFile(path+".gz", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}
@@ -780,6 +891,9 @@ func CreateOutputsFromConfig(config *Config) (*OutputManager, error) {
 	manager := NewOutputManager()
 	minLevel := config.GetLevel()
 
+	// Build a redactor from config; applied to persistent sinks.
+	redactor := NewRedactor(config.Redaction)
+
 	// Console output
 	if config.Output.Console.Enabled {
 		console, err := NewConsoleOutput(
@@ -795,14 +909,17 @@ func CreateOutputsFromConfig(config *Config) (*OutputManager, error) {
 
 	// File output
 	if config.Output.File.Enabled {
-		fileOutput, err := NewFileOutput(config.Output.File, minLevel)
+		fileOutput, err := NewFileOutputWithRedactor(config.Output.File, minLevel, redactor)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create file output: %w", err)
 		}
 		manager.AddOutput(fileOutput)
 	}
 
-	// Webhook output for alerts (if configured)
+	// Webhook output for alerts (if configured). The URL's scheme is verified
+	// HTTPS by Config.Validate() at logger construction time, so we will only
+	// send alert payloads (which may contain log details) over an encrypted
+	// channel.
 	if config.Detection.WebhookURL != "" {
 		webhook, err := NewWebhookOutput(config.Detection.WebhookURL)
 		if err != nil {

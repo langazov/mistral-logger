@@ -26,9 +26,12 @@ rules:
 
   - id: xss_001
     name: XSS Attempt - Script Tag
-    description: Detects cross-site scripting patterns with script tags
+    description: "Detects cross-site scripting patterns with script tags"
     severity: critical
-    pattern: '<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>'
+    # Linear-time alternative to the previous nested-quantifier pattern
+    # `<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>` which was vulnerable
+    # to catastrophic backtracking (ReDoS).
+    pattern: '<script[\s\S]*?</script>'
     fields:
       input: true
       url: true
@@ -38,7 +41,7 @@ rules:
 
   - id: xss_002
     name: XSS Attempt - JavaScript URI
-    description: Detects XSS attempts using javascript: URIs
+    description: "Detects XSS attempts using javascript: URIs"
     severity: critical
     pattern: 'javascript:'
     fields:

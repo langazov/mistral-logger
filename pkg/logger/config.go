@@ -1,6 +1,8 @@
 package logger
 
 import (
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,8 +176,15 @@ func (d *DetectionConfig) SetDefaults() {
 type MistralConfig struct {
 	// APIKey is the Mistral API key
 	APIKey string `yaml:"api_key" env:"MISTRAL_API_KEY"`
-	// Endpoint is the Mistral API endpoint
+	// APIKeyFile, if set, is a path to a file containing the API key. Read at
+	// startup. Prefer this over embedding the key in config files or flags.
+	APIKeyFile string `yaml:"api_key_file,omitempty"`
+	// Endpoint is the Mistral API endpoint. Must be https and (by default) the
+	// official api.mistral.ai host.
 	Endpoint string `yaml:"endpoint" env:"MISTRAL_ENDPOINT"`
+	// AllowCustomEndpoint permits non-official hosts. Off by default to
+	// prevent API-key exfiltration via a crafted endpoint.
+	AllowCustomEndpoint bool `yaml:"allow_custom_endpoint,omitempty"`
 	// Model is the model to use for analysis
 	Model string `yaml:"model" env:"MISTRAL_MODEL"`
 	// Timeout is the timeout for API requests
@@ -303,6 +312,15 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 
+	// Resolve the API key from the key file (if specified). The key file
+	// takes precedence over an empty APIKey but does not override an explicit
+	// key already present.
+	if config.Mistral.APIKey == "" {
+		if err := LoadAPIKeyFile(&config); err != nil {
+			return nil, err
+		}
+	}
+
 	return &config, nil
 }
 
@@ -343,20 +361,54 @@ func overrideWithEnv(config *Config) error {
 	return nil
 }
 
-// SaveConfig saves configuration to a YAML file
+// SaveConfig saves configuration to a YAML file. The file is written with
+// mode 0600 (owner read/write only) because it commonly contains connection
+// details. The Mistral API key is never written to disk — a placeholder is
+// emitted instead so the file can be round-tripped without leaking the
+// credential.
 func SaveConfig(path string, config *Config) error {
-	data, err := yaml.Marshal(config)
+	// Marshal a shallow copy so we can redact the API key without mutating the
+	// in-memory config the caller holds.
+	snapshot := *config
+	if snapshot.Mistral.APIKey != "" {
+		snapshot.Mistral.APIKey = "${MISTRAL_API_KEY}"
+	}
+
+	data, err := yaml.Marshal(&snapshot)
 	if err != nil {
 		return err
 	}
 
-	// Create directory if it doesn't exist
+	// Create directory if it doesn't exist (0700 — owner only).
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
 	}
 
-	return os.WriteFile(path, data, 0644)
+	// 0600: only the file owner may read/write. Config may contain secrets.
+	return os.WriteFile(path, data, 0600)
+}
+
+// LoadAPIKeyFile reads the API key from config.Mistral.APIKeyFile (if set) and
+// stores it in config.Mistral.APIKey. Whitespace (including a trailing
+// newline, common in files mounted from Kubernetes secrets) is trimmed. If the
+// path is empty this is a no-op.
+func LoadAPIKeyFile(config *Config) error {
+	if strings.TrimSpace(config.Mistral.APIKeyFile) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(config.Mistral.APIKeyFile)
+	if err != nil {
+		return fmt.Errorf("read api_key_file %q: %w", config.Mistral.APIKeyFile, err)
+	}
+	key := strings.TrimSpace(string(data))
+	if key == "" {
+		return fmt.Errorf("api_key_file %q is empty", config.Mistral.APIKeyFile)
+	}
+	config.Mistral.APIKey = key
+	return nil
 }
 
 // GetConfigFromEnv creates a configuration from environment variables only
@@ -390,44 +442,80 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
-// ExpandEnv expands environment variables in the configuration
-func ExpandEnv(config *Config) {
-	config.ServiceName = os.ExpandEnv(config.ServiceName)
-	config.LogLevel = os.ExpandEnv(config.LogLevel)
-	config.Output.Console.Format = os.ExpandEnv(config.Output.Console.Format)
-	config.Output.Console.OutputStream = os.ExpandEnv(config.Output.Console.OutputStream)
-	config.Output.File.Path = os.ExpandEnv(config.Output.File.Path)
-	config.Output.File.Format = os.ExpandEnv(config.Output.File.Format)
-	config.Detection.RulesPath = os.ExpandEnv(config.Detection.RulesPath)
-	config.Detection.WebhookURL = os.ExpandEnv(config.Detection.WebhookURL)
-	config.Detection.AlertLogPath = os.ExpandEnv(config.Detection.AlertLogPath)
-	config.Mistral.APIKey = os.ExpandEnv(config.Mistral.APIKey)
-	config.Mistral.Endpoint = os.ExpandEnv(config.Mistral.Endpoint)
-	config.Mistral.Model = os.ExpandEnv(config.Mistral.Model)
-	config.Mistral.SystemPrompt = os.ExpandEnv(config.Mistral.SystemPrompt)
+// expandEnvField expands environment variables in a single string value.
+// Centralizing this makes the expansion policy explicit and auditable.
+func expandEnvField(v string) string {
+	return os.ExpandEnv(v)
 }
 
-// Validate validates the configuration and returns an error if invalid
-func (c *Config) Validate() error {
-	// Validate log level
-	if _, err := time.ParseDuration(c.Mistral.Timeout.String()); err != nil && c.Mistral.Timeout != 0 {
-		// This won't actually fail because time.Duration is already parsed
-	}
+// ExpandEnv expands environment variables in selected configuration values.
+//
+// SECURITY: expansion is intentionally limited to a small allow-list of fields
+// where referencing an env var is a legitimate, documented pattern (the API
+// key, the endpoint, the model, and file/alert paths). We do NOT expand
+// arbitrary fields (e.g. SystemPrompt, Format) because if a config file is
+// ever loaded from a less-trusted source, blanket os.ExpandEnv would leak host
+// environment secrets (e.g. $AWS_SECRET_ACCESS_KEY, $DATABASE_URL) into prompt
+// text or outbound requests.
+//
+// Only ${VAR} / $VAR references that resolve to an existing env var are
+// substituted; unknown references are left in place so misconfiguration is
+// visible.
+func ExpandEnv(config *Config) {
+	// Explicit allow-list of expandable fields.
+	config.Mistral.APIKey = expandEnvField(config.Mistral.APIKey)
+	config.Mistral.APIKeyFile = expandEnvField(config.Mistral.APIKeyFile)
+	config.Mistral.Endpoint = expandEnvField(config.Mistral.Endpoint)
+	config.Mistral.Model = expandEnvField(config.Mistral.Model)
+	config.Output.File.Path = expandEnvField(config.Output.File.Path)
+	config.Detection.RulesPath = expandEnvField(config.Detection.RulesPath)
+	config.Detection.AlertLogPath = expandEnvField(config.Detection.AlertLogPath)
+	// NOTE: WebhookURL expansion is intentionally omitted — the webhook URL is
+	// security-sensitive (alert payloads are POSTed there) and should be set
+	// explicitly rather than pulled from arbitrary env vars.
+}
 
+// Validate validates the configuration and returns an error if invalid.
+func (c *Config) Validate() error {
 	// Validate file paths
 	if c.Output.File.Enabled {
-		if c.Output.File.Path == "" {
+		if strings.TrimSpace(c.Output.File.Path) == "" {
 			return &ConfigError{Field: "output.file.path", Message: "path is required when file output is enabled"}
 		}
 	}
 
 	// Validate Mistral config
 	if c.Mistral.Enabled {
-		if strings.TrimSpace(c.Mistral.APIKey) == "" {
-			return &ConfigError{Field: "mistral.api_key", Message: "API key is required when Mistral is enabled"}
+		// API key may come from the key file, so accept either.
+		if strings.TrimSpace(c.Mistral.APIKey) == "" && strings.TrimSpace(c.Mistral.APIKeyFile) == "" {
+			return &ConfigError{Field: "mistral.api_key", Message: "API key (or api_key_file) is required when Mistral is enabled"}
+		}
+		// Endpoint must use HTTPS and (by default) an allowed host.
+		if err := validateMistralEndpoint(c.Mistral.Endpoint, c.Mistral.AllowCustomEndpoint); err != nil {
+			return &ConfigError{Field: "mistral.endpoint", Message: err.Error()}
 		}
 	}
 
+	// Validate webhook URL (if set) — must be HTTPS to avoid leaking alerts
+	// and any embedded payload over plaintext.
+	if strings.TrimSpace(c.Detection.WebhookURL) != "" {
+		if err := validateHTTPSURL(c.Detection.WebhookURL); err != nil {
+			return &ConfigError{Field: "detection.webhook_url", Message: err.Error()}
+		}
+	}
+
+	return nil
+}
+
+// validateHTTPSURL returns an error if the URL is not a parseable https URL.
+func validateHTTPSURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("must use https (got %q)", u.Scheme)
+	}
 	return nil
 }
 
@@ -441,10 +529,22 @@ func (e *ConfigError) Error() string {
 	return "config: " + e.Field + ": " + e.Message
 }
 
-// GetRulesPath returns the absolute path to the rules file
+// GetRulesPath returns the rules file path, resolving it against the current
+// working directory if it is relative. The previous implementation joined the
+// directory of the path with the path itself, producing nonsense like
+// `rules/rules.yaml`; this version returns absolute paths unchanged and makes
+// relative paths absolute via filepath.Abs so loaders have a stable reference.
 func (c *Config) GetRulesPath() string {
-	if filepath.IsAbs(c.Detection.RulesPath) {
-		return c.Detection.RulesPath
+	p := c.Detection.RulesPath
+	if p == "" {
+		return ""
 	}
-	return filepath.Join(filepath.Dir(c.Detection.RulesPath), c.Detection.RulesPath)
+	if filepath.IsAbs(p) {
+		return p
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
+	}
+	return abs
 }

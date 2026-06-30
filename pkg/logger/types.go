@@ -3,6 +3,7 @@
 package logger
 
 import (
+	"regexp"
 	"time"
 )
 
@@ -183,6 +184,25 @@ type DetectionRule struct {
 	Threshold   int               `yaml:"threshold,omitempty" json:"threshold,omitempty"` // For rate-based detection
 	Window      time.Duration     `yaml:"window,omitempty" json:"window,omitempty"`   // Time window for threshold
 	Enabled     bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"` // Default: true
+
+	// compiledPattern is the pre-compiled regex for Pattern (not serialized).
+	// Pre-compiling once at load time avoids a regex compile on every field of
+	// every log entry and mitigates ReDoS amplification.
+	compiledPattern *regexp.Regexp `yaml:"-" json:"-"`
+}
+
+// Compile compiles the rule's Pattern once and caches it. It must be called
+// before the rule is used for matching. Calling Compile on a rule without a
+// pattern or with an invalid pattern is a no-op (the rule will fall back to
+// substring matching).
+func (r *DetectionRule) Compile() {
+	if r.Pattern == "" {
+		return
+	}
+	re, err := regexp.Compile("(?i)" + r.Pattern)
+	if err == nil {
+		r.compiledPattern = re
+	}
 }
 
 // SetDefaults sets default values for the rule

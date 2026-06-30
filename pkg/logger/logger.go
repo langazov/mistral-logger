@@ -40,17 +40,31 @@ func New(config *Config) (*Logger, error) {
 		config.SetDefaults()
 	}
 
+	// Validate the configuration up front (file paths, API key presence,
+	// HTTPS endpoints, etc.). Previously this method existed but was never
+	// called, allowing misconfigured deployments to proceed silently into
+	// broken/degraded states.
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+
 	// Create output manager
 	outputManager, err := CreateOutputsFromConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create output manager: %w", err)
 	}
 
-	// Create Mistral client
-	mistralClient, err := NewMistralClient(&config.Mistral)
-	if err != nil {
-		// Mistral client creation failed, but we can continue without it
-		// In production, you might want to log this error
+	// Create Mistral client. If Mistral is enabled and the client fails to
+	// initialize, surface the error rather than silently continuing with no
+	// AI-based detection (a degraded security posture the operator may never
+	// notice).
+	var mistralClient *MistralClient
+	if config.Mistral.Enabled {
+		mc, err := NewMistralClient(&config.Mistral)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Mistral client: %w", err)
+		}
+		mistralClient = mc
 	}
 
 	// Create alert channel
@@ -78,8 +92,8 @@ func New(config *Config) (*Logger, error) {
 		buffer:      logBuffer,
 		output:      outputManager,
 		detector:    detector,
-		mistral:    mistralClient,
-		minLevel:   config.GetLevel(),
+		mistral:     mistralClient,
+		minLevel:    config.GetLevel(),
 		serviceName: config.ServiceName,
 		fields:      make(Fields),
 		context:     Context{},
@@ -151,40 +165,49 @@ func (l *Logger) Stop() error {
 
 // Log logs a message with the given level and fields
 func (l *Logger) Log(level Level, message string, fields ...Field) {
-	if level < l.minLevel {
+	// Snapshot minLevel under the read lock; SetLevel writes it under the
+	// write lock.
+	l.mu.RLock()
+	minLevel := l.minLevel
+	if level < minLevel {
+		l.mu.RUnlock()
 		return
 	}
 
 	// Create log entry
 	entry := NewLogEntry(level, message)
-	
-	// Add service name
+
+	// Snapshot the logger's derived context + fields under the read lock so we
+	// get a consistent view (and so concurrent WithField/WithFields cannot
+	// mutate shared state while we iterate). This previously iterated l.fields
+	// WITHOUT the lock, racing WithField's mutation of the shared map.
 	entry.Source = l.serviceName
-	
-	// Add context
-	if l.context.RequestID != "" {
-		entry.RequestID = l.context.RequestID
+	ctx := l.context
+	lf := l.fields
+	l.mu.RUnlock()
+
+	// Add context from the snapshot
+	if ctx.RequestID != "" {
+		entry.RequestID = ctx.RequestID
 	}
-	if l.context.SessionID != "" {
-		entry.SessionID = l.context.SessionID
+	if ctx.SessionID != "" {
+		entry.SessionID = ctx.SessionID
 	}
-	if l.context.UserID != "" {
-		entry.UserID = l.context.UserID
+	if ctx.UserID != "" {
+		entry.UserID = ctx.UserID
 	}
-	if l.context.IPAddress != "" {
-		entry.IPAddress = l.context.IPAddress
+	if ctx.IPAddress != "" {
+		entry.IPAddress = ctx.IPAddress
 	}
-	if l.context.Source != "" {
-		entry.Source = l.context.Source
+	if ctx.Source != "" {
+		entry.Source = ctx.Source
 	}
-	
-	// Add stored fields
-	if len(l.fields) > 0 {
-		for k, v := range l.fields {
-			entry.Fields[k] = v
-		}
+
+	// Add stored fields (from the snapshot).
+	for k, v := range lf {
+		entry.Fields[k] = v
 	}
-	
+
 	// Add provided fields
 	for _, field := range fields {
 		entry.Fields[field.Key] = field.Value
@@ -214,88 +237,114 @@ func (l *Logger) Error(message string, fields ...Field) {
 	l.Log(LevelError, message, fields...)
 }
 
-// Fatal logs a fatal message and panics
+// Fatal logs a fatal message and panics. (Previously this also called the
+// package-level Fatal which would panic a second time after the panic in this
+// method unwound; we now panic exactly once.)
 func (l *Logger) Fatal(message string, fields ...Field) {
 	l.Log(LevelFatal, message, fields...)
 	panic(message)
 }
 
-// WithField adds a field to the logger that will be included in all subsequent logs
+// WithField adds a field to the logger that will be included in all subsequent
+// logs. The derived logger owns a deep copy of the fields map so that further
+// With* calls (on either logger) cannot mutate the parent's fields — this
+// prevents cross-request data leakage and the data race the previous shallow
+// copy caused.
 func (l *Logger) WithField(key string, value interface{}) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 
-	newLogger := *l
-	if newLogger.fields == nil {
-		newLogger.fields = make(Fields)
-	}
+	newLogger := l.cloneLocked()
 	newLogger.fields[key] = value
-	return &newLogger
+	return newLogger
 }
 
-// WithFields adds multiple fields to the logger
+// WithFields adds multiple fields to the logger. Like WithField, the fields
+// map is deep-copied so the parent and child loggers do not share a map.
 func (l *Logger) WithFields(fields Fields) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 
-	newLogger := *l
-	if newLogger.fields == nil {
-		newLogger.fields = make(Fields)
-	}
+	newLogger := l.cloneLocked()
 	for k, v := range fields {
 		newLogger.fields[k] = v
 	}
-	return &newLogger
+	return newLogger
+}
+
+// cloneLocked returns a derived logger with an independent copy of the fields
+// map and its own mutex. The caller must hold at least l.mu.RLock().
+//
+// We deliberately do NOT copy l.mu (a sync.RWMutex must not be copied by
+// value); instead we build a fresh Logger struct. The expensive state
+// (buffer/detector/output/mistral client) is shared by pointer, which is the
+// intended usage model for derived loggers.
+func (l *Logger) cloneLocked() *Logger {
+	// Deep-copy the fields map so the child cannot mutate the parent's map.
+	newFields := make(Fields, len(l.fields)+2)
+	for k, v := range l.fields {
+		newFields[k] = v
+	}
+	return &Logger{
+		config:      l.config,
+		buffer:      l.buffer,
+		output:      l.output,
+		detector:    l.detector,
+		mistral:     l.mistral,
+		minLevel:    l.minLevel,
+		serviceName: l.serviceName,
+		fields:      newFields,
+		context:     l.context,
+		stopChan:    l.stopChan,
+		// fresh mu — do NOT copy l.mu
+		// started stays false on the derived logger intentionally; the parent's
+		// lifecycle (Start/Stop) governs the shared buffer.
+	}
 }
 
 // WithRequestID adds a request ID to the logger context
 func (l *Logger) WithRequestID(id string) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	newLogger := *l
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	newLogger := l.cloneLocked()
 	newLogger.context.RequestID = id
-	return &newLogger
+	return newLogger
 }
 
 // WithSessionID adds a session ID to the logger context
 func (l *Logger) WithSessionID(id string) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	newLogger := *l
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	newLogger := l.cloneLocked()
 	newLogger.context.SessionID = id
-	return &newLogger
+	return newLogger
 }
 
 // WithUserID adds a user ID to the logger context
 func (l *Logger) WithUserID(id string) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	newLogger := *l
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	newLogger := l.cloneLocked()
 	newLogger.context.UserID = id
-	return &newLogger
+	return newLogger
 }
 
 // WithIPAddress adds an IP address to the logger context
 func (l *Logger) WithIPAddress(ip string) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	newLogger := *l
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	newLogger := l.cloneLocked()
 	newLogger.context.IPAddress = ip
-	return &newLogger
+	return newLogger
 }
 
 // WithSource adds a source to the logger context
 func (l *Logger) WithSource(source string) *Logger {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	newLogger := *l
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	newLogger := l.cloneLocked()
 	newLogger.context.Source = source
-	return &newLogger
+	return newLogger
 }
 
 // SetLevel sets the minimum log level
@@ -464,10 +513,16 @@ func Error(message string, fields ...Field) {
 	}
 }
 
-// Fatal logs a fatal message using the default logger and panics
+// Fatal logs a fatal message using the default logger and panics. It does not
+// double-panic: if the default logger is available it calls (*Logger).Fatal
+// (which panics), otherwise we panic here. The previous implementation called
+// l.Fatal (which itself panics) and then panicked again, producing a nested
+// panic.
 func Fatal(message string, fields ...Field) {
-	if l, err := GetDefaultLogger(); err == nil {
+	l, err := GetDefaultLogger()
+	if err == nil && l != nil {
 		l.Fatal(message, fields...)
+		return
 	}
 	panic(message)
 }

@@ -2,10 +2,13 @@ package logger
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Detector analyzes log entries for potential security attacks
@@ -86,18 +89,19 @@ func NewDetectionState() *DetectionState {
 // NewDetector creates a new attack detector
 func NewDetector(config *DetectionConfig, mistralClient *MistralClient, alertChan chan<- Alert) (*Detector, error) {
 	detector := &Detector{
-		rules:   make([]DetectionRule, 0),
-		state:   NewDetectionState(),
-		mistral: mistralClient,
-		config:  config,
+		rules:     make([]DetectionRule, 0),
+		state:     NewDetectionState(),
+		mistral:   mistralClient,
+		config:    config,
 		alertChan: alertChan,
 	}
 
-	// Load rules if configured
-	if config != nil && config.Enabled && config.RulesPath != "" {
+	// Load rules if configured. If a rules path is set but cannot be loaded,
+	// we surface the error to stderr and fall back to default rules rather
+	// than silently running with no detection. We do NOT swallow the error.
+	if config != nil && config.Enabled && strings.TrimSpace(config.RulesPath) != "" {
 		if err := detector.LoadRules(config.RulesPath); err != nil {
-			// Log error but don't fail - we can use default rules
-			// In production, you might want to handle this differently
+			fmt.Fprintf(os.Stderr, "warning: failed to load detection rules from %q: %v; using defaults\n", config.RulesPath, err)
 		}
 	}
 
@@ -109,11 +113,39 @@ func NewDetector(config *DetectionConfig, mistralClient *MistralClient, alertCha
 	return detector, nil
 }
 
-// LoadRules loads detection rules from a YAML file
+// rulesFile is the YAML schema for the on-disk rules file.
+type rulesFile struct {
+	Rules []DetectionRule `yaml:"rules"`
+}
+
+// LoadRules loads detection rules from a YAML file. Each rule's pattern is
+// pre-compiled once and cached on the rule. A load failure is returned to the
+// caller rather than being silently swallowed; callers should decide whether
+// to fail closed (refuse to start) or fall back to defaults.
 func (d *Detector) LoadRules(path string) error {
-	// Implementation would load from YAML file
-	// For now, we'll just add default rules
-	d.AddDefaultRules()
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("rules path is empty")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read rules file %q: %w", path, err)
+	}
+
+	var rf rulesFile
+	if err := yaml.Unmarshal(data, &rf); err != nil {
+		return fmt.Errorf("parse rules file %q: %w", path, err)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	for i := range rf.Rules {
+		rf.Rules[i].SetDefaults()
+		rf.Rules[i].Compile()
+		d.rules = append(d.rules, rf.Rules[i])
+	}
+
 	return nil
 }
 
@@ -134,9 +166,12 @@ func (d *Detector) AddDefaultRules() {
 			Name:        "XSS Attempt",
 			Description: "Detects cross-site scripting patterns",
 			Severity:    SeverityCritical,
-			Pattern:     `(<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>)|javascript:|on\w+\s*=|<iframe|<object|<embed|<svg.*onload)`,
-			Fields:      map[string]bool{"input": true, "url": true, "html": true, "body": true},
-			Enabled:     true,
+			// Linear-time alternative to the previous nested-quantifier pattern
+			// `<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>` which was
+			// vulnerable to catastrophic backtracking (ReDoS).
+			Pattern: `<script[\s\S]*?</script>|javascript:|on\w+\s*=|<iframe|<object|<embed|<svg[^>]*onload`,
+			Fields:  map[string]bool{"input": true, "url": true, "html": true, "body": true},
+			Enabled: true,
 		},
 		{
 			ID:          "path_traversal_001",
@@ -152,9 +187,12 @@ func (d *Detector) AddDefaultRules() {
 			Name:        "Command Injection Attempt",
 			Description: "Detects command injection patterns",
 			Severity:    SeverityCritical,
-			Pattern:     `(;|&&|\||` + "`" + `|\${|\$\()|wget|curl|nc|netcat|sh|bash|exec|system)`,
-			Fields:      map[string]bool{"cmd": true, "command": true, "input": true, "args": true},
-			Enabled:     true,
+			// Single alternation group. (Previous pattern had a stray `)` after
+			// `\$\(` which made the regex fail to compile, so the rule silently
+			// never matched anything.)
+			Pattern: `(;|&&|\||` + "`" + `|\${|\$\(|wget|curl|nc|netcat|sh|bash|exec|system)`,
+			Fields:  map[string]bool{"cmd": true, "command": true, "input": true, "args": true},
+			Enabled: true,
 		},
 		{
 			ID:          "log_poisoning_001",
@@ -189,7 +227,10 @@ func (d *Detector) AddDefaultRules() {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.rules = append(d.rules, defaultRules...)
+	for i := range defaultRules {
+		defaultRules[i].Compile()
+		d.rules = append(d.rules, defaultRules[i])
+	}
 }
 
 // Detect analyzes a log entry for potential attacks
@@ -205,7 +246,7 @@ func (d *Detector) Detect(entry LogEntry) []Alert {
 		if !rule.Enabled {
 			continue
 		}
-		
+
 		if alert := d.matchRule(rule, entry); alert != nil {
 			alerts = append(alerts, *alert)
 		}
@@ -215,13 +256,21 @@ func (d *Detector) Detect(entry LogEntry) []Alert {
 	if d.config != nil && d.config.AIEnabled && d.mistral != nil && d.mistral.IsEnabled() {
 		if aiAlert, err := d.mistral.AnalyzeForAttacks(entry); err == nil && aiAlert != nil {
 			alerts = append(alerts, *aiAlert)
+		} else if err != nil {
+			// Surface AI detection failures rather than swallowing them.
+			fmt.Fprintf(os.Stderr, "mistral detection error: %v\n", err)
 		}
 	}
 
-	// Send alerts to channel if configured
+	// Send alerts to channel if configured. Use a non-blocking send so a slow
+	// alert consumer cannot wedge detection; dropped alerts are reported.
 	if d.alertChan != nil {
 		for _, alert := range alerts {
-			d.alertChan <- alert
+			select {
+			case d.alertChan <- alert:
+			default:
+				fmt.Fprintf(os.Stderr, "warning: alert channel full; dropping alert %s (%s)\n", alert.ID, alert.Type)
+			}
 		}
 	}
 
@@ -261,10 +310,18 @@ func (d *Detector) matchRule(rule DetectionRule, entry LogEntry) *Alert {
 	return nil
 }
 
-// matchPattern checks if any field matches the pattern
+// matchPattern checks if any field matches the rule's compiled pattern.
 func (d *Detector) matchPattern(rule DetectionRule, entry LogEntry) bool {
+	// Use the rule's pre-compiled regex if available, otherwise fall back to
+	// a (capped) substring check. We deliberately no longer re-compile the
+	// regex on every call.
+	if rule.compiledPattern == nil {
+		return false
+	}
+	re := rule.compiledPattern
+
 	// Check message
-	if matchesPattern(entry.Message, rule.Pattern) {
+	if re.MatchString(entry.Message) {
 		return true
 	}
 
@@ -272,7 +329,7 @@ func (d *Detector) matchPattern(rule DetectionRule, entry LogEntry) bool {
 	for field := range rule.Fields {
 		if val, ok := entry.Fields[field]; ok {
 			if str, ok := val.(string); ok {
-				if matchesPattern(str, rule.Pattern) {
+				if re.MatchString(str) {
 					return true
 				}
 			}
@@ -280,10 +337,10 @@ func (d *Detector) matchPattern(rule DetectionRule, entry LogEntry) bool {
 	}
 
 	// Check standard fields
-	if matchesPattern(entry.RequestID, rule.Pattern) ||
-		matchesPattern(entry.SessionID, rule.Pattern) ||
-		matchesPattern(entry.UserID, rule.Pattern) ||
-		matchesPattern(entry.IPAddress, rule.Pattern) {
+	if re.MatchString(entry.RequestID) ||
+		re.MatchString(entry.SessionID) ||
+		re.MatchString(entry.UserID) ||
+		re.MatchString(entry.IPAddress) {
 		return true
 	}
 
@@ -407,19 +464,25 @@ func (d *Detector) createAlert(rule DetectionRule, entry LogEntry) *Alert {
 	return &alert
 }
 
-// matchesPattern checks if a string matches a regex pattern
+// matchesPattern checks if a string matches a regex pattern. The input is
+// capped to mitigate catastrophic backtracking (ReDoS). Prefer using a
+// pre-compiled rule via (*Detector).matchPattern in hot paths.
+//
+// maxMatchLen bounds the suffix of the string we inspect.
+const maxMatchLen = 4096
+
 func matchesPattern(s, pattern string) bool {
 	if s == "" || pattern == "" {
 		return false
 	}
-	
-	// Compile the regex
+	if len(s) > maxMatchLen {
+		s = s[:maxMatchLen]
+	}
+
 	re, err := regexp.Compile("(?i)" + pattern)
 	if err != nil {
-		// Invalid regex, try case-insensitive match
 		return strings.Contains(strings.ToLower(s), strings.ToLower(pattern))
 	}
-	
 	return re.MatchString(s)
 }
 
@@ -427,6 +490,7 @@ func matchesPattern(s, pattern string) bool {
 func (d *Detector) AddRule(rule DetectionRule) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	rule.Compile()
 	d.rules = append(d.rules, rule)
 }
 

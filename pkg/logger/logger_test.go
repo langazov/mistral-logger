@@ -167,12 +167,6 @@ func TestOutputTypeString(t *testing.T) {
 	}
 }
 
-func TestGetConfigFromEnv(t *testing.T) {
-	// This test would require setting environment variables
-	// We'll skip it for now as it's more of an integration test
-	t.Skip("Skipping environment variable test")
-}
-
 func TestLoadConfigFromString(t *testing.T) {
 	yamlStr := `
 service_name: test-service
