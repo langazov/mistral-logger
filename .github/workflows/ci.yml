@@ -15,7 +15,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26.4"
 
       - name: Download dependencies
         run: go mod download
@@ -34,11 +34,15 @@ jobs:
   govulncheck:
     name: Govulncheck
     runs-on: ubuntu-latest
+    # Informational: govulncheck reports vulnerabilities but does not block
+    # PRs. There is always a window between a CVE disclosure and the patched
+    # Go release; making this non-blocking avoids stale PRs during that window.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26.4"
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: Run govulncheck
