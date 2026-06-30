@@ -15,8 +15,9 @@ import (
 	"github.com/emilo/mistral-logger/pkg/logger"
 )
 
-// Version is the version of the logger
-const Version = "0.1.0"
+// Version is the version of the logger. Overridden at build time via
+// -ldflags "-X main.Version=v1.0.0". Defaults to "dev" for local builds.
+var Version = "dev"
 
 func main() {
 	// Parse command line flags
