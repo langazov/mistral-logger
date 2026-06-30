@@ -162,25 +162,43 @@ func (m *OutputManager) OutputCount() int {
 
 // ConsoleOutput writes log entries to the console (stdout or stderr)
 type ConsoleOutput struct {
-	format     string
-	output     *os.File
-	mu         sync.Mutex
-	minLevel   Level
+	format   string
+	output   *os.File
+	mu       sync.Mutex
+	minLevel Level
+	useColor bool
 }
 
-// NewConsoleOutput creates a new console output handler
+// SetColor explicitly enables or disables ANSI color output, overriding the
+// auto-detected TTY check.
+func (c *ConsoleOutput) SetColor(enabled bool) { c.useColor = enabled }
+
+// NewConsoleOutput creates a new console output handler. ANSI colors are
+// auto-enabled when the output is a terminal (TTY) and auto-disabled when
+// piped to a file.
 func NewConsoleOutput(format string, outputStream string, minLevel Level) (*ConsoleOutput, error) {
 	outputFile := os.Stdout
-	
+
 	if strings.ToLower(outputStream) == "stderr" {
 		outputFile = os.Stderr
 	}
-	
+
 	return &ConsoleOutput{
-		format:    format,
-		output:    outputFile,
-		minLevel:  minLevel,
+		format:   format,
+		output:   outputFile,
+		minLevel: minLevel,
+		useColor: isTerminal(outputFile),
 	}, nil
+}
+
+// isTerminal returns true if f is connected to a terminal (character device).
+// This avoids raw ANSI escape codes in piped/file output.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
 }
 
 // Write writes a log entry to the console
@@ -241,29 +259,38 @@ func (c *ConsoleOutput) formatJSON(entry LogEntry) (string, error) {
 	return string(data), nil
 }
 
-// formatText formats a log entry as plain text
+// formatText formats a log entry as colored plain text. ANSI colors are only
+// emitted when useColor is true (auto-detected at construction time).
 func (c *ConsoleOutput) formatText(entry LogEntry) (string, error) {
 	var sb strings.Builder
 
-	// Timestamp
-	sb.WriteString(entry.Timestamp.Format("2006-01-02 15:04:05.000"))
+	// Timestamp — dim gray
+	sb.WriteString(c.color(colorTimestamp, entry.Timestamp.Format("2006-01-02 15:04:05.000")))
 	sb.WriteString(" ")
 
-	// Level (with color in terminal)
+	// Level — severity-colored, padded to 5 chars for alignment
 	levelStr := entry.Level.String()
 	levelColor := getLevelColor(entry.Level)
-	sb.WriteString(fmt.Sprintf("%s[%s]%s", levelColor, levelStr, resetColor))
+	if c.useColor {
+		sb.WriteString(levelColor + ansiBold + "[" + levelStr + "]" + resetColor)
+	} else {
+		sb.WriteString("[" + levelStr + "]")
+	}
 	sb.WriteString(" ")
 
-	// Source if present
+	// Source — blue
 	if entry.Source != "" {
-		sb.WriteString(fmt.Sprintf("[%s] ", entry.Source))
+		sb.WriteString(c.color(colorSource, "["+entry.Source+"]") + " ")
 	}
 
-	// Message
-	sb.WriteString(entry.Message)
+	// Message — default (no color); bold for Error/Fatal
+	if entry.Level >= LevelError {
+		sb.WriteString(c.color(ansiBold, entry.Message))
+	} else {
+		sb.WriteString(entry.Message)
+	}
 
-	// Fields
+	// Fields — cyan keys, white values
 	if len(entry.Fields) > 0 {
 		sb.WriteString(" ")
 		first := true
@@ -272,47 +299,55 @@ func (c *ConsoleOutput) formatText(entry LogEntry) (string, error) {
 				sb.WriteString(" ")
 			}
 			first = false
-			sb.WriteString(fmt.Sprintf("%s=%v", k, v))
+			if c.useColor {
+				sb.WriteString(colorFieldKey + k + "=" + colorFieldValue + fmt.Sprintf("%v", v) + resetColor)
+			} else {
+				sb.WriteString(fmt.Sprintf("%s=%v", k, v))
+			}
 		}
 	}
 
-	// Context IDs
+	// Context IDs — magenta
 	if entry.RequestID != "" || entry.SessionID != "" || entry.UserID != "" || entry.IPAddress != "" {
 		sb.WriteString(" ")
+		parts := make([]string, 0, 4)
 		if entry.RequestID != "" {
-			sb.WriteString(fmt.Sprintf("request_id=%s", entry.RequestID))
+			parts = append(parts, "request_id="+entry.RequestID)
 		}
 		if entry.SessionID != "" {
-			if entry.RequestID != "" {
-				sb.WriteString(" ")
-			}
-			sb.WriteString(fmt.Sprintf("session_id=%s", entry.SessionID))
+			parts = append(parts, "session_id="+entry.SessionID)
 		}
 		if entry.UserID != "" {
-			if entry.RequestID != "" || entry.SessionID != "" {
-				sb.WriteString(" ")
-			}
-			sb.WriteString(fmt.Sprintf("user_id=%s", entry.UserID))
+			parts = append(parts, "user_id="+entry.UserID)
 		}
 		if entry.IPAddress != "" {
-			if entry.RequestID != "" || entry.SessionID != "" || entry.UserID != "" {
-				sb.WriteString(" ")
-			}
-			sb.WriteString(fmt.Sprintf("ip=%s", entry.IPAddress))
+			parts = append(parts, "ip="+entry.IPAddress)
 		}
+		sb.WriteString(c.color(colorContext, strings.Join(parts, " ")))
 	}
 
 	return sb.String(), nil
 }
 
-// ANSI color codes
+// ANSI color / style codes
 const (
 	resetColor = "\033[0m"
-	colorDebug = "\033[36m"  // Cyan
-	colorInfo  = "\033[32m"  // Green
-	colorWarn  = "\033[33m"  // Yellow
-	colorError = "\033[31m"  // Red
-	colorFatal = "\033[35m"  // Magenta
+	// Styles
+	ansiBold = "\033[1m"
+	ansiDim  = "\033[2m"
+	// Foreground colors
+	colorDebug = "\033[36m" // Cyan
+	colorInfo  = "\033[32m" // Green
+	colorWarn  = "\033[33m" // Yellow
+	colorError = "\033[31m" // Red
+	colorFatal = "\033[35m" // Magenta
+	// Extended colors for text-format elements
+	colorTimestamp = "\033[90m" // Bright black (gray)
+	colorSource    = "\033[34m" // Blue
+	colorFieldKey  = "\033[36m" // Cyan
+	colorFieldValue= "\033[37m" // White
+	colorContext   = "\033[35m" // Magenta
+	colorAlert     = "\033[1;31m" // Bold red
 )
 
 // getLevelColor returns the ANSI color code for a log level
@@ -333,6 +368,14 @@ func getLevelColor(level Level) string {
 	}
 }
 
+// color wraps s in the given ANSI code + reset, but only if coloring is on.
+func (c *ConsoleOutput) color(code, s string) string {
+	if !c.useColor {
+		return s
+	}
+	return code + s + resetColor
+}
+
 // WriteAlert writes an alert to the console
 func (c *ConsoleOutput) WriteAlert(alert Alert) error {
 	formatted, err := c.formatAlert(alert)
@@ -351,18 +394,27 @@ func (c *ConsoleOutput) WriteAlert(alert Alert) error {
 // formatAlert formats an alert
 func (c *ConsoleOutput) formatAlert(alert Alert) (string, error) {
 	entry := alert.Entry
-	entry.Message = fmt.Sprintf("ALERT: %s - %s", alert.Type, alert.Message)
-	
+	alertPrefix := fmt.Sprintf("ALERT [%s] %s - ", strings.ToUpper(alert.Severity), alert.Type)
+	entry.Message = alertPrefix + alert.Message
+
 	// Add alert metadata to fields
 	if entry.Fields == nil {
 		entry.Fields = make(map[string]interface{})
 	}
 	entry.Fields["alert_id"] = alert.ID
-	entry.Fields["alert_type"] = alert.Type
 	entry.Fields["alert_severity"] = alert.Severity
 	entry.Fields["alert_timestamp"] = alert.Timestamp.Format(time.RFC3339)
 
-	return c.formatEntry(entry)
+	formatted, err := c.formatEntry(entry)
+	if err != nil {
+		return "", err
+	}
+	// Wrap the entire alert line in bold red when color is enabled so it
+	// stands out from regular log output.
+	if c.useColor {
+		return colorAlert + formatted + resetColor, nil
+	}
+	return formatted, nil
 }
 
 // Close closes the console output (no-op for console)
@@ -969,6 +1021,9 @@ func CreateOutputsFromConfig(config *Config) (*OutputManager, error) {
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create console output: %w", err)
+		}
+		if config.Output.Console.NoColor {
+			console.SetColor(false)
 		}
 		manager.AddOutput(console)
 	}

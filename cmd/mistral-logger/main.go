@@ -33,6 +33,7 @@ func main() {
 	mistralAPIKeyFile := flag.String("mistral-api-key-file", "", "Path to a file containing the Mistral API key (preferred over env for mounted secrets)")
 	mistralEndpoint := flag.String("mistral-endpoint", "https://api.mistral.ai/v1", "Mistral API endpoint (must be https)")
 	mistralModel := flag.String("mistral-model", "mistral-tiny", "Mistral model to use")
+	noColor := flag.Bool("no-color", false, "Disable ANSI color output")
 	detectionEnabled := flag.Bool("detection", true, "Enable attack detection")
 	detectionAI := flag.Bool("detection-ai", false, "Enable AI-based detection")
 	version := flag.Bool("version", false, "Show version and exit")
@@ -56,6 +57,13 @@ func main() {
 	config := &logger.Config{
 		ServiceName: *serviceName,
 		LogLevel:    *logLevel,
+		Output: logger.OutputConfig{
+			Console: logger.ConsoleOutputConfig{
+				Enabled: true,
+				Format:  "text",
+				NoColor: *noColor,
+			},
+		},
 		Detection: logger.DetectionConfig{
 			Enabled:   *detectionEnabled,
 			AIEnabled: *detectionAI,

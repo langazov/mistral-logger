@@ -142,7 +142,7 @@ func TestConsoleOutputWriteAlert(t *testing.T) {
 	alert := NewAlert("a-1", "sql_injection", SeverityCritical, "bad input", NewLogEntry(LevelError, "x"))
 	formatted, err := c.formatAlert(alert)
 	require.NoError(t, err)
-	assert.Contains(t, formatted, "ALERT: sql_injection")
+	assert.Contains(t, formatted, "ALERT [CRITICAL] sql_injection")
 	assert.Contains(t, formatted, "a-1")
 }
 

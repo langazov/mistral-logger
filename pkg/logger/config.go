@@ -80,6 +80,9 @@ type ConsoleOutputConfig struct {
 	Format string `yaml:"format"`
 	// OutputStream is the stream to write to (stdout, stderr)
 	OutputStream string `yaml:"output_stream"`
+	// NoColor disables ANSI color output. By default colors are auto-detected
+	// (on when writing to a terminal, off when piped to a file).
+	NoColor bool `yaml:"no_color"`
 }
 
 // SetDefaults sets default values for the console output configuration
