@@ -1,0 +1,249 @@
+# Default Attack Detection Rules for Mistral Logger
+# These rules are used to detect potential security attacks in log entries
+
+rules:
+  - id: sql_injection_001
+    name: SQL Injection Attempt
+    description: Detects SQL injection patterns in request parameters
+    severity: critical
+    pattern: '(\''|"|;|--|\b(OR|AND)\b\s+\d+\s*=\s*\d+|\b(UNION|SELECT|INSERT|DELETE|DROP|ALTER|CREATE|TRUNCATE|EXEC|EXECUTE)\b)'
+    fields:
+      query: true
+      params: true
+      sql: true
+      input: true
+    enabled: true
+
+  - id: sql_injection_002
+    name: SQL Injection with Comment
+    description: Detects SQL injection with SQL comments
+    severity: critical
+    pattern: '(/\*|\*/|--|#)'
+    fields:
+      query: true
+      params: true
+    enabled: true
+
+  - id: xss_001
+    name: XSS Attempt - Script Tag
+    description: Detects cross-site scripting patterns with script tags
+    severity: critical
+    pattern: '<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>'
+    fields:
+      input: true
+      url: true
+      html: true
+      body: true
+    enabled: true
+
+  - id: xss_002
+    name: XSS Attempt - JavaScript URI
+    description: Detects XSS attempts using javascript: URIs
+    severity: critical
+    pattern: 'javascript:'
+    fields:
+      input: true
+      url: true
+      href: true
+      src: true
+    enabled: true
+
+  - id: xss_003
+    name: XSS Attempt - Event Handlers
+    description: Detects XSS attempts with event handler attributes
+    severity: critical
+    pattern: 'on\w+\s*='
+    fields:
+      input: true
+      html: true
+      body: true
+    enabled: true
+
+  - id: xss_004
+    name: XSS Attempt - Iframe
+    description: Detects XSS attempts using iframe tags
+    severity: high
+    pattern: '<iframe\b[^>]*>'
+    fields:
+      input: true
+      html: true
+    enabled: true
+
+  - id: path_traversal_001
+    name: Path Traversal - Dot Dot Slash
+    description: Detects path traversal attempts with ../
+    severity: high
+    pattern: '\.\./'
+    fields:
+      path: true
+      file: true
+      url: true
+      input: true
+    enabled: true
+
+  - id: path_traversal_002
+    name: Path Traversal - Dot Dot Backslash
+    description: Detects path traversal attempts with ..\
+    severity: high
+    pattern: '\.\.\\'
+    fields:
+      path: true
+      file: true
+    enabled: true
+
+  - id: path_traversal_003
+    name: Path Traversal - Common Files
+    description: Detects access to common sensitive files
+    severity: high
+    pattern: '(/etc/passwd|/etc/shadow|/etc/group|/etc/hosts)'
+    fields:
+      path: true
+      file: true
+      url: true
+    enabled: true
+
+  - id: command_injection_001
+    name: Command Injection - Semicolon
+    description: Detects command injection attempts with semicolon
+    severity: critical
+    pattern: ';'
+    fields:
+      cmd: true
+      command: true
+      input: true
+      args: true
+    enabled: true
+
+  - id: command_injection_002
+    name: Command Injection - Double Ampersand
+    description: Detects command injection attempts with &&
+    severity: critical
+    pattern: '&&'
+    fields:
+      cmd: true
+      command: true
+      input: true
+    enabled: true
+
+  - id: command_injection_003
+    name: Command Injection - Pipe
+    description: Detects command injection attempts with pipe
+    severity: critical
+    pattern: '\|'
+    fields:
+      cmd: true
+      command: true
+      input: true
+    enabled: true
+
+  - id: command_injection_004
+    name: Command Injection - Backtick
+    description: Detects command injection attempts with backticks
+    severity: critical
+    pattern: '`'
+    fields:
+      cmd: true
+      command: true
+      input: true
+    enabled: true
+
+  - id: command_injection_005
+    name: Command Injection - Command Substitution
+    description: Detects command injection with command substitution
+    severity: critical
+    pattern: '(\${|\$\()'
+    fields:
+      cmd: true
+      command: true
+      input: true
+    enabled: true
+
+  - id: command_injection_006
+    name: Command Injection - Common Tools
+    description: Detects command injection attempts with common tools
+    severity: critical
+    pattern: '(wget|curl|nc|netcat|sh|bash|exec|system)'
+    fields:
+      cmd: true
+      command: true
+      input: true
+    enabled: true
+
+  - id: log_poisoning_001
+    name: Log Poisoning - Newline
+    description: Detects log poisoning attempts with newlines
+    severity: medium
+    pattern: '\n'
+    fields:
+      input: true
+      message: true
+    enabled: true
+
+  - id: log_poisoning_002
+    name: Log Poisoning - Null Byte
+    description: Detects log poisoning attempts with null bytes
+    severity: medium
+    pattern: '\x00'
+    fields:
+      input: true
+      message: true
+    enabled: true
+
+  - id: brute_force_001
+    name: Brute Force Login Attempt
+    description: Multiple failed login attempts from same IP
+    severity: high
+    threshold: 5
+    window: 5m
+    fields:
+      event: true
+      status: true
+    enabled: true
+
+  - id: brute_force_002
+    name: Brute Force - Fast Attempts
+    description: Very fast login attempts from same IP
+    severity: critical
+    threshold: 10
+    window: 1m
+    fields:
+      event: true
+      status: true
+    enabled: true
+
+  - id: ddos_001
+    name: DDoS Attack - High Request Rate
+    description: High request rate from a single IP
+    severity: high
+    threshold: 100
+    window: 1m
+    enabled: true
+
+  - id: ddos_002
+    name: DDoS Attack - Very High Request Rate
+    description: Very high request rate from a single IP
+    severity: critical
+    threshold: 500
+    window: 1m
+    enabled: true
+
+  - id: directory_listing_001
+    name: Directory Listing Attempt
+    description: Detects attempts to list directories
+    severity: medium
+    pattern: '(?i)directory\s+listing'
+    fields:
+      path: true
+      url: true
+    enabled: true
+
+  - id: sensitive_data_exposure_001
+    name: Sensitive Data Exposure
+    description: Detects potential exposure of sensitive data
+    severity: critical
+    pattern: '(password|secret|token|api_key|apikey|credit_card|ssn|social_security)'
+    fields:
+      message: true
+      response: true
+      body: true
+    enabled: true
