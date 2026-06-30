@@ -25,6 +25,9 @@ build: ## Build the CLI binary for the current platform
 run: build ## Build and run the CLI (reads from stdin)
 	./$(BINARY)
 
+example: ## Run the feature-demonstration example
+	go run ./cmd/example
+
 install: ## go install the CLI to $GOPATH/bin
 	go install -ldflags "$(LDFLAGS)" $(CMD)
 
