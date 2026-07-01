@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/emilo/mistral-logger/pkg/logger"
+	"github.com/langazov/mistral-logger/pkg/logger"
 )
 
 // Version is the version of the logger. Overridden at build time via

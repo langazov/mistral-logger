@@ -28,10 +28,10 @@ Built-in detection for:
 
 ```bash
 # Using go get
-go get github.com/emilo/mistral-logger/pkg/logger
+go get github.com/langazov/mistral-logger/pkg/logger
 
 # Or clone the repository
-git clone https://github.com/emilo/mistral-logger.git
+git clone https://github.com/langazov/mistral-logger.git
 cd mistral-logger
 go mod tidy
 ```
@@ -44,7 +44,7 @@ go mod tidy
 package main
 
 import (
-    "github.com/emilo/mistral-logger/pkg/logger"
+    "github.com/langazov/mistral-logger/pkg/logger"
 )
 
 func main() {
@@ -74,7 +74,7 @@ func main() {
 package main
 
 import (
-    "github.com/emilo/mistral-logger/pkg/logger"
+    "github.com/langazov/mistral-logger/pkg/logger"
 )
 
 func main() {

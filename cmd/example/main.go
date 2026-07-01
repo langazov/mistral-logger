@@ -6,7 +6,7 @@ package main
 import (
 	"time"
 
-	"github.com/emilo/mistral-logger/pkg/logger"
+	"github.com/langazov/mistral-logger/pkg/logger"
 )
 
 func main() {

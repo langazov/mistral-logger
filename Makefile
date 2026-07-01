@@ -3,7 +3,7 @@
 
 BINARY   = mistral-logger
 VERSION  = $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-MODULE   = github.com/emilo/mistral-logger
+MODULE   = github.com/langazov/mistral-logger
 CMD      = ./cmd/mistral-logger
 PKG      = ./pkg/logger
 LDFLAGS  = -s -w -X main.Version=$(VERSION)

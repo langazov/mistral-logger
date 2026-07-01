@@ -1,4 +1,4 @@
-module github.com/emilo/mistral-logger
+module github.com/langazov/mistral-logger
 
 go 1.26.4
 
