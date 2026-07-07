@@ -71,7 +71,7 @@ jobs:
           cd dist
           sha256sum * | tee checksums-${{ matrix.os }}-${{ matrix.arch }}.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mistral-logger-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
